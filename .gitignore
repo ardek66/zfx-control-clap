@@ -1,10 +1,13 @@
 /target/
 **/target/
 /wine_prefix/
+/wine_clap/
 /clap_dist/
+/clap_dist_windows/
 /clap-validator/
 /E_ZFX_Win/
 /E_ZFX_Win.zip
+/zfx-clap-*.zip
 /ghidra_proj/
 __pycache__/
 *.pyc
