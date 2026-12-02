@@ -314,15 +314,20 @@ impl EventLoop {
                 Ok(())
             }
             WindowThreadRequest::SuggestScaleFactor(scale) => {
-                // If the scaling factor is already provided by the system, do nothing
                 if !self.window.scaling_factor.suggest(scale) {
                     return Ok(());
                 };
 
-                let current_logical_size = self.window.get_size().to_logical::<f64>(1.0);
-                let new_physical_size = current_logical_size.to_physical(scale);
+                let new_scale = self.window.scaling_factor.get();
+                self.window.main_thread_shared.set_scaling_factor(new_scale);
 
-                self.window.resize_immediately(new_physical_size, &*self.handler)?;
+                // Keep the current physical pixel size. Embedded CLAP hosts size the
+                // parent from `get_size` (already scaled); only the logical↔physical
+                // mapping / egui PPP should change here. Callers that need a different
+                // physical size should `resize` explicitly.
+                let physical = self.window.get_size();
+                self.handler
+                    .resized(WindowSize::from_physical(physical.cast(), new_scale))?;
                 self.handler.damage(DamageArea::FullWindow);
                 self.draw_now = true;
 

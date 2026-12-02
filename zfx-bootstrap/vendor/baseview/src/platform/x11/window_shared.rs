@@ -27,21 +27,26 @@ pub struct ScalingFactor {
 
 impl ScalingFactor {
     pub fn get(&self) -> f64 {
-        if let Some(factor) = self.system.get() {
-            return factor;
-        };
-
+        // Host/plugin-provided scale (CLAP `set_scale` via fallback) must win over
+        // Xft.dpi. DAW UI scale and desktop DPI often disagree; preferring OS DPI
+        // while the parent is sized from the host scale leaves egui drawing into a
+        // corner of an oversized embed.
         if let Some(factor) = self.suggested.get() {
+            return factor;
+        }
+
+        if let Some(factor) = self.system.get() {
             return factor;
         }
 
         1.0
     }
 
+    /// Records a host-suggested scale. Returns `true` when the effective scale changed.
     pub fn suggest(&self, value: f64) -> bool {
+        let before = self.get();
         self.suggested.set(Some(value));
-
-        self.system.get().is_none()
+        (before - self.get()).abs() > f64::EPSILON
     }
 }
 
@@ -80,7 +85,11 @@ impl WindowInner {
 
         let scaling = xcb_connection.get_scaling();
 
-        let initial_scale_factor = scaling.unwrap_or(1.0);
+        // Prefer an explicit host/plugin fallback (CLAP `set_scale`) over Xft.dpi.
+        let initial_scale_factor = options
+            .fallback_scale_factor
+            .or(scaling)
+            .unwrap_or(1.0);
         shared.set_scaling_factor(initial_scale_factor);
 
         let physical_size = options.size.to_physical(initial_scale_factor);

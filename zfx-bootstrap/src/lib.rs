@@ -52,7 +52,10 @@ impl Plugin for ZfxBootstrapPlugin {
     type Shared<'a> = ZfxShared;
     type MainThread<'a> = ZfxMainThread<'a>;
 
-    fn declare_extensions(builder: &mut PluginExtensions<Self>, _shared: Option<&Self::Shared<'_>>) {
+    fn declare_extensions(
+        builder: &mut PluginExtensions<Self>,
+        _shared: Option<&Self::Shared<'_>>,
+    ) {
         builder.register::<clack_extensions::params::PluginParams>();
         builder.register::<clack_extensions::gui::PluginGui>();
         builder.register::<PluginAudioPorts>();
@@ -222,6 +225,10 @@ pub struct ZfxMainThread<'a> {
     pub shared: &'a ZfxShared,
     pub host: HostMainThreadHandle<'a>,
     pub gui_window: std::cell::RefCell<Option<baseview::Window>>,
+    /// Absolute GUI scale from CLAP `set_scale` (1.0 = 100%). X11/Win32 sizes are physical.
+    pub gui_scale: std::cell::Cell<f64>,
+    /// True once the host has called `set_scale` (so we may override OS DPI).
+    pub gui_scale_from_host: std::cell::Cell<bool>,
 }
 impl<'a> PluginMainThread<'a, ZfxShared> for ZfxMainThread<'a> {
     fn on_main_thread(&self) {
@@ -362,14 +369,16 @@ impl PluginMainThreadParams for ZfxMainThread<'_> {
         let mut new_os_mode: Option<resampler::OversamplingMode> = None;
         #[cfg(feature = "feat_oversampling")]
         let mut new_os_phase: Option<resampler::OversamplingPhase> = None;
-        for (id, val) in input_parameter_changes.into_iter().filter_map(|event| {
-            match event.as_core_event() {
-                Some(CoreEventSpace::ParamValue(p)) => {
-                    p.param_id().map(|id| (id.get(), p.value()))
-                }
-                _ => None,
-            }
-        }) {
+        for (id, val) in
+            input_parameter_changes
+                .into_iter()
+                .filter_map(|event| match event.as_core_event() {
+                    Some(CoreEventSpace::ParamValue(p)) => {
+                        p.param_id().map(|id| (id.get(), p.value()))
+                    }
+                    _ => None,
+                })
+        {
             let _ = self.shared.param_values.set(id, val);
             #[cfg(feature = "feat_oversampling")]
             match id {
@@ -672,6 +681,17 @@ where
     )
 }
 
+fn de_flag<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<String>::deserialize(deserializer)?;
+    Ok(opt.is_some_and(|value| {
+        let trimmed = value.trim();
+        trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+    }))
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct EfxTypeInfo {
     #[serde(rename = "Total")]
@@ -747,6 +767,142 @@ pub struct Ctrl {
     pub sub_ctrl: Option<u32>,
     #[serde(rename = "DisableToolTip", default, deserialize_with = "de_opt_u32")]
     pub disable_tool_tip: Option<u32>,
+    #[serde(rename = "CollisionAreas", default)]
+    pub collision_areas: CollisionAreas,
+    #[serde(rename = "SetWhenEdited", default)]
+    pub set_when_edited: SetWhenEdited,
+    #[serde(rename = "InitWhenCtrlClick", default, deserialize_with = "de_flag")]
+    pub init_when_ctrl_click: bool,
+    #[serde(rename = "OnIfNotMin", default, deserialize_with = "de_flag")]
+    pub on_if_not_min: bool,
+    #[serde(rename = "@prm2", default, deserialize_with = "de_opt_u32")]
+    pub prm2: Option<u32>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct CollisionAreas {
+    #[serde(rename = "CollisionArea", default)]
+    pub area: Vec<CollisionArea>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct CollisionArea {
+    #[serde(rename = "@shape", default)]
+    pub shape: String,
+    #[serde(rename = "Rect", default)]
+    pub rect: Option<CollisionRect>,
+    #[serde(rename = "Radius", default, deserialize_with = "de_opt_f32")]
+    pub radius: Option<f32>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct CollisionRect {
+    #[serde(rename = "X", default)]
+    pub x: f32,
+    #[serde(rename = "Y", default)]
+    pub y: f32,
+    #[serde(rename = "Width", default)]
+    pub width: f32,
+    #[serde(rename = "Height", default)]
+    pub height: f32,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct SetWhenEdited {
+    #[serde(rename = "WillSet", default)]
+    pub will_set: Vec<WillSet>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct WillSet {
+    #[serde(rename = "Prm")]
+    pub prm: u32,
+    #[serde(rename = "To")]
+    pub to: f32,
+}
+
+impl Ctrl {
+    /// Pointer hit. An empty collision list uses the sprite rectangle.
+    /// Otherwise the point must fall in any listed shape. Rects are absolute.
+    /// A circle is centered on `CenterX`/`CenterY` (widget center when those
+    /// are absent) and uses `Radius`.
+    #[must_use]
+    pub fn contains_point(&self, x: f32, y: f32) -> bool {
+        if self.collision_areas.area.is_empty() {
+            return point_in_rect(x, y, self.pos_x, self.pos_y, self.width, self.height);
+        }
+        self.collision_areas
+            .area
+            .iter()
+            .any(|area| area.contains_point(self, x, y))
+    }
+
+    /// Parameter writes implied by `SetWhenEdited`, not including this control's own parameter.
+    #[must_use]
+    pub fn edits_when_edited(&self) -> Vec<(u32, f64)> {
+        self.set_when_edited
+            .will_set
+            .iter()
+            .map(|rule| (rule.prm, f64::from(rule.to)))
+            .collect()
+    }
+
+    /// LED lamp test. `OnIfNotMin` lights while the value is above its minimum.
+    #[must_use]
+    pub fn led_is_on(&self, cur: f64, min: f64, max: f64) -> bool {
+        if self.on_if_not_min {
+            return cur > min;
+        }
+        self.param_of_index.map_or_else(
+            || cur >= min.midpoint(max),
+            |target| (cur.round() as u32) == target,
+        )
+    }
+
+    /// Image index from `FUN_1001bb50` / `FUN_1002a0b0`.
+    /// The builder stores `prm2 - 1` and the scaler returns
+    /// `(prm2 - 1) * current / max`, or 0 when `max` is 0.
+    #[must_use]
+    pub fn prm2_image_index(prm2: u32, current: i32, max: i32) -> i32 {
+        if max == 0 {
+            return 0;
+        }
+        let scale = i64::from(prm2) - 1;
+        let quot = scale * i64::from(current) / i64::from(max);
+        i32::try_from(quot).unwrap_or(if quot.is_negative() {
+            i32::MIN
+        } else {
+            i32::MAX
+        })
+    }
+
+    fn circle_center(&self) -> (f32, f32) {
+        let cx = self.center_x.unwrap_or(self.width * 0.5);
+        let cy = self.center_y.unwrap_or(self.height * 0.5);
+        (self.pos_x + cx, self.pos_y + cy)
+    }
+}
+
+impl CollisionArea {
+    fn contains_point(&self, ctrl: &Ctrl, x: f32, y: f32) -> bool {
+        if self.shape.eq_ignore_ascii_case("circle") {
+            let Some(radius) = self.radius else {
+                return false;
+            };
+            let (cx, cy) = ctrl.circle_center();
+            let dx = x - cx;
+            let dy = y - cy;
+            return dx.mul_add(dx, dy * dy) <= radius * radius;
+        }
+        let Some(rect) = self.rect.as_ref() else {
+            return false;
+        };
+        point_in_rect(x, y, rect.x, rect.y, rect.width, rect.height)
+    }
+}
+
+fn point_in_rect(x: f32, y: f32, left: f32, top: f32, width: f32, height: f32) -> bool {
+    x >= left && y >= top && x <= left + width && y <= top + height
 }
 
 /// How parameter 0 bypasses the effect. Resolved once, when the processor starts.
@@ -754,9 +910,13 @@ pub struct Ctrl {
 enum BypassMode {
     Never,
     /// Bypassed at or above the midpoint of the parameter range.
-    ActiveHigh { threshold: f64 },
+    ActiveHigh {
+        threshold: f64,
+    },
     /// Bypassed below the midpoint. Used for on/off and power switches.
-    ActiveLow { threshold: f64 },
+    ActiveLow {
+        threshold: f64,
+    },
 }
 
 impl BypassMode {
@@ -837,11 +997,50 @@ const WAIT_FILL_EPS: f64 = 0.05;
 /// `N * L ≤ 1`. Sized for ~8–10 ZFX in series (amps/distortion often at 4× OS);
 /// 4× only moves right on this curve, still bounded by `L`.
 const WAIT_FILL_L: f64 = 0.10;
+/// Under Wine, cross-process `WaitOnAddress` + WoW64 worker scheduling commonly
+/// exceeds the native 10% budget (~2.1 ms at 1024/48 kHz), so every callback
+/// misses and PDC glitches. Allow a much larger same-callback wait when Wine is
+/// detected (overridable via `ZFX_WAIT_FILL_L`).
+#[cfg(target_os = "windows")]
+const WAIT_FILL_L_WINE: f64 = 0.65;
 /// Argument where fill sits halfway between [`WAIT_FILL_EPS`] and [`WAIT_FILL_L`].
 const WAIT_FILL_N_HALF: f64 = 512.0;
 /// Consecutive same-callback hits required before clearing PDC spill.
 /// Stops `clap.latency` flickering 0 ↔ live under marginal load.
 const PIPELINE_EXIT_HITS: u8 = 2;
+
+/// True when the Windows build is running under Wine (`ntdll!wine_get_version`).
+#[cfg(target_os = "windows")]
+fn running_under_wine() -> bool {
+    use std::sync::OnceLock;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    static UNDER_WINE: OnceLock<bool> = OnceLock::new();
+    *UNDER_WINE.get_or_init(|| {
+        // SAFETY: ntdll is always mapped; probing a known optional export.
+        unsafe {
+            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+            if ntdll.is_null() {
+                return false;
+            }
+            GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+        }
+    })
+}
+
+fn wait_fill_l() -> f64 {
+    if let Ok(raw) = std::env::var("ZFX_WAIT_FILL_L") {
+        if let Ok(v) = raw.parse::<f64>() {
+            if v.is_finite() && v > WAIT_FILL_EPS && v <= 0.95 {
+                return v;
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    if running_under_wine() {
+        return WAIT_FILL_L_WINE;
+    }
+    WAIT_FILL_L
+}
 
 /// Fraction of block wall-time allowed for one same-callback futex wait.
 ///
@@ -849,7 +1048,7 @@ const PIPELINE_EXIT_HITS: u8 = 2;
 /// `fill = L - (L - eps) / (1 + log2(max(frames, F0) / F0) / log2(N_half / F0))`.
 ///
 /// Oversampling is folded in by evaluating at `host_frames * os_factor`: more DSP
-/// work moves right on the same curve, still bounded by `L`.
+/// work moves right on this curve, still bounded by `L`.
 ///
 /// The curve is the gate for **when** to escalate: wait up to `B`, and on miss
 /// spill one `live_block` of delay reported via `clap.latency` (PDC). At small
@@ -857,9 +1056,10 @@ const PIPELINE_EXIT_HITS: u8 = 2;
 /// to dropouts in a multi-FX chain.
 fn wait_fill(frames: f64) -> f64 {
     let frames = frames.max(1.0);
+    let l = wait_fill_l();
     let u = (frames.max(WAIT_FILL_F0_FRAMES) / WAIT_FILL_F0_FRAMES).log2();
     let u_half = (WAIT_FILL_N_HALF / WAIT_FILL_F0_FRAMES).log2();
-    WAIT_FILL_L - (WAIT_FILL_L - WAIT_FILL_EPS) / (1.0 + u / u_half)
+    l - (l - WAIT_FILL_EPS) / (1.0 + u / u_half)
 }
 
 struct OutgoingBlock<'a> {
@@ -925,10 +1125,7 @@ impl ZfxAudioProcessor<'_> {
         let mut batch = ParamBatch::empty();
         for (idx, param) in self.shared.params.iter().enumerate() {
             #[cfg(feature = "feat_oversampling")]
-            if matches!(
-                param.id,
-                PARAM_OVERSAMPLING | PARAM_OVERSAMPLING_METHOD
-            ) {
+            if matches!(param.id, PARAM_OVERSAMPLING | PARAM_OVERSAMPLING_METHOD) {
                 continue;
             }
             let Some(val) = self.shared.param_values.get(param.id) else {
@@ -1001,7 +1198,27 @@ impl ZfxAudioProcessor<'_> {
         }
         // SAFETY: same mapped bridge as `try_send_params`.
         let bridge = unsafe { &*ptr };
-        bridge.skip_finished(&mut self.collected);
+        #[cfg(feature = "feat_oversampling")]
+        {
+            // Drain every finished audio block through the downsampler so FIR
+            // history stays contiguous across bypass; param slots are skipped.
+            loop {
+                let before = self.collected;
+                match bridge.pop_finished(
+                    &mut self.collected,
+                    &mut self.os_out_l,
+                    &mut self.os_out_r,
+                ) {
+                    Some(block) => self.drain_collected_fir(block),
+                    None if self.collected == before => break,
+                    None => {}
+                }
+            }
+        }
+        #[cfg(not(feature = "feat_oversampling"))]
+        {
+            bridge.skip_finished(&mut self.collected);
+        }
     }
 
     fn write_block(
@@ -1114,12 +1331,7 @@ impl ZfxAudioProcessor<'_> {
 
     /// Count a catch-up hit while spilled. Clears PDC only after a short streak
     /// so marginal load cannot bounce host latency every block.
-    fn note_spill_hit(
-        &mut self,
-        bridge: &protocol::ZfxSharedBridge,
-        target: u32,
-        frames: usize,
-    ) {
+    fn note_spill_hit(&mut self, bridge: &protocol::ZfxSharedBridge, target: u32, frames: usize) {
         self.spill_hits = self.spill_hits.saturating_add(1);
         if self.spill_hits >= PIPELINE_EXIT_HITS {
             self.pull_target(bridge, target, frames);
@@ -1150,27 +1362,61 @@ impl ZfxAudioProcessor<'_> {
             self.out_r[..n].copy_from_slice(&self.os_out_r[..n]);
             return;
         }
-        if block_host > 0
-            && block_host <= count
+        let out_n = block_host.min(count);
+        if out_n > 0
             && dsp_frames == block_host * usize::from(block.os_factor)
             && dsp_frames <= self.os_out_l.len()
         {
-            let prev_mode = self.oversampler.mode();
-            let prev_phase = self.oversampler.phase();
-            let block_mode = match block.os_factor {
-                2 => resampler::OversamplingMode::Double,
-                4 => resampler::OversamplingMode::Quad,
-                _ => resampler::OversamplingMode::Off,
-            };
-            self.oversampler.set_config(block_mode, prev_phase);
-            self.oversampler.downsample(
-                &self.os_out_l[..dsp_frames],
-                &self.os_out_r[..dsp_frames],
-                &mut self.out_l[..block_host],
-                &mut self.out_r[..block_host],
-            );
-            self.oversampler.set_config(prev_mode, prev_phase);
+            self.downsample_collected(block, out_n);
         }
+    }
+
+    /// Advance downsample FIR for a collected OS block. Writes into `out_*`
+    /// for `host_frames` samples (caller may treat that as scratch when draining).
+    #[cfg(feature = "feat_oversampling")]
+    fn downsample_collected(&mut self, block: protocol::CollectedBlock, host_frames: usize) {
+        let block_host = usize::try_from(block.host_frames).unwrap_or(0);
+        let dsp_frames = usize::try_from(block.dsp_frames).unwrap_or(0);
+        let out_n = host_frames
+            .min(block_host)
+            .min(self.out_l.len())
+            .min(self.out_r.len());
+        if out_n == 0
+            || block.os_factor <= 1
+            || dsp_frames != block_host * usize::from(block.os_factor)
+            || dsp_frames > self.os_out_l.len()
+        {
+            return;
+        }
+        let prev_mode = self.oversampler.mode();
+        let prev_phase = self.oversampler.phase();
+        let block_mode = match block.os_factor {
+            2 => resampler::OversamplingMode::Double,
+            4 => resampler::OversamplingMode::Quad,
+            _ => resampler::OversamplingMode::Off,
+        };
+        self.oversampler.set_config(block_mode, prev_phase);
+        self.oversampler.downsample(
+            &self.os_out_l[..dsp_frames],
+            &self.os_out_r[..dsp_frames],
+            &mut self.out_l[..out_n],
+            &mut self.out_r[..out_n],
+        );
+        self.oversampler.set_config(prev_mode, prev_phase);
+    }
+
+    /// Advance FIR over a discarded OS block without presenting it.
+    #[cfg(feature = "feat_oversampling")]
+    fn drain_collected_fir(&mut self, block: protocol::CollectedBlock) {
+        if block.os_factor <= 1 {
+            return;
+        }
+        let block_host = usize::try_from(block.host_frames).unwrap_or(0);
+        if block_host == 0 {
+            return;
+        }
+        // Downsample into outs as scratch; caller clears before presenting target.
+        self.downsample_collected(block, block_host);
     }
 
     /// Play the oldest finished audio (PDC-spill / early pull).
@@ -1180,11 +1426,9 @@ impl ZfxAudioProcessor<'_> {
     fn pull_ready(&mut self, bridge: &protocol::ZfxSharedBridge, host_frames: usize) -> bool {
         #[cfg(feature = "feat_oversampling")]
         {
-            let Some(block) = bridge.collect_output(
-                &mut self.collected,
-                &mut self.os_out_l,
-                &mut self.os_out_r,
-            ) else {
+            let Some(block) =
+                bridge.collect_output(&mut self.collected, &mut self.os_out_l, &mut self.os_out_r)
+            else {
                 return false;
             };
             self.clear_output(host_frames);
@@ -1214,13 +1458,9 @@ impl ZfxAudioProcessor<'_> {
         }
     }
 
-    /// Play exactly `target`, discarding older finished blocks if needed.
-    fn pull_target(
-        &mut self,
-        bridge: &protocol::ZfxSharedBridge,
-        target: u32,
-        host_frames: usize,
-    ) {
+    /// Play exactly `target`. Older finished audio is drained through the
+    /// oversampler (FIR continuity) then discarded for playback.
+    fn pull_target(&mut self, bridge: &protocol::ZfxSharedBridge, target: u32, host_frames: usize) {
         self.clear_output(host_frames);
 
         #[cfg(not(feature = "feat_oversampling"))]
@@ -1234,13 +1474,24 @@ impl ZfxAudioProcessor<'_> {
         }
 
         #[cfg(feature = "feat_oversampling")]
-        if let Some(block) = bridge.collect_target(
-            &mut self.collected,
-            target,
-            &mut self.os_out_l,
-            &mut self.os_out_r,
-        ) {
-            self.apply_collected(block, host_frames);
+        {
+            while target.wrapping_sub(self.collected) > 0 {
+                let before = self.collected;
+                let present = before.wrapping_add(1) == target;
+                match bridge.pop_finished(
+                    &mut self.collected,
+                    &mut self.os_out_l,
+                    &mut self.os_out_r,
+                ) {
+                    Some(block) if present => {
+                        self.clear_output(host_frames);
+                        self.apply_collected(block, host_frames);
+                    }
+                    Some(block) => self.drain_collected_fir(block),
+                    None if self.collected == before => break, // nothing finished yet
+                    None => {}                                 // param slot; keep draining
+                }
+            }
         }
     }
 
@@ -1269,54 +1520,67 @@ impl ZfxAudioProcessor<'_> {
 
         #[allow(clippy::cast_possible_truncation)]
         let sample_rate = self.host_sample_rate as f32 * f32::from(os_factor);
-        let collected = self.collected;
-        let published = {
+        let budget = self.block_budget_us(frames_u32, os_factor);
+        let callback_start = std::time::Instant::now();
+        let mut published = self.publish_audio_block(
+            bridge,
+            frames_u32,
+            dsp_frames,
+            os_factor,
             #[cfg(feature = "feat_oversampling")]
-            let (left, right_feed) = if use_oversampling {
-                (&self.os_in_l[..dsp_frames], &self.os_in_r[..dsp_frames])
-            } else {
-                (&self.in_l[..dsp_frames], &self.in_r[..dsp_frames])
-            };
-            #[cfg(not(feature = "feat_oversampling"))]
-            let (left, right_feed) = (&self.in_l[..dsp_frames], &self.in_r[..dsp_frames]);
-            let right: &[f32] = if stereo { right_feed } else { left };
-            Self::write_block(
-                bridge,
-                collected,
-                &OutgoingBlock {
-                    kind: protocol::SLOT_AUDIO,
-                    host_frames: frames_u32,
-                    os_factor,
-                    sample_rate,
-                    left,
-                    right,
-                    transport,
-                    batch,
-                },
-            )
-        };
+            use_oversampling,
+            stereo,
+            sample_rate,
+            transport,
+            batch,
+        );
 
         if !published {
-            // Prefer a finished worker block; otherwise keep holding last outs.
-            if !spilled {
-                let _ = self.pull_ready(bridge, frames);
+            // Depth-2 full: wait for the worker to free a slot, pull, retry once.
+            let pending = bridge.submit_seq.load(Ordering::Acquire);
+            let wait_start = std::time::Instant::now();
+            let freed = bridge.wait_done(pending, budget);
+            let wait_us = u32::try_from(wait_start.elapsed().as_micros()).unwrap_or(u32::MAX);
+            if self
+                .shared
+                .ipc_timing
+                .record(self.live_block.max(frames_u32), os_factor, wait_us, freed)
+            {
+                self.host.shared().request_callback();
             }
-            self.enter_pipeline();
-            return;
+            let _ = self.pull_ready(bridge, frames);
+            if freed {
+                published = self.publish_audio_block(
+                    bridge,
+                    frames_u32,
+                    dsp_frames,
+                    os_factor,
+                    #[cfg(feature = "feat_oversampling")]
+                    use_oversampling,
+                    stereo,
+                    sample_rate,
+                    transport,
+                    batch,
+                );
+            }
+            if !published {
+                self.enter_pipeline();
+                return;
+            }
         }
 
         self.commit_params(batch);
         let target = bridge.submit_seq.load(Ordering::Acquire);
-        let budget = self.block_budget_us(frames_u32, os_factor);
+        let spent_us = u64::try_from(callback_start.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let remaining = budget.saturating_sub(spent_us);
         let wait_start = std::time::Instant::now();
-        let hit = bridge.wait_done(target, budget);
+        let hit = bridge.wait_done(target, remaining);
         let wait_us = u32::try_from(wait_start.elapsed().as_micros()).unwrap_or(u32::MAX);
-        if self.shared.ipc_timing.record(
-            self.live_block.max(frames_u32),
-            os_factor,
-            wait_us,
-            hit,
-        ) {
+        if self
+            .shared
+            .ipc_timing
+            .record(self.live_block.max(frames_u32), os_factor, wait_us, hit)
+        {
             // First sample since last main-thread drain — wake once to log.
             self.host.shared().request_callback();
         }
@@ -1337,6 +1601,44 @@ impl ZfxAudioProcessor<'_> {
             let _ = self.pull_ready(bridge, frames);
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish_audio_block(
+        &self,
+        bridge: &protocol::ZfxSharedBridge,
+        frames_u32: u32,
+        dsp_frames: usize,
+        os_factor: u8,
+        #[cfg(feature = "feat_oversampling")] use_oversampling: bool,
+        stereo: bool,
+        sample_rate: f32,
+        transport: BlockTransport,
+        batch: &ParamBatch,
+    ) -> bool {
+        #[cfg(feature = "feat_oversampling")]
+        let (left, right_feed) = if use_oversampling {
+            (&self.os_in_l[..dsp_frames], &self.os_in_r[..dsp_frames])
+        } else {
+            (&self.in_l[..dsp_frames], &self.in_r[..dsp_frames])
+        };
+        #[cfg(not(feature = "feat_oversampling"))]
+        let (left, right_feed) = (&self.in_l[..dsp_frames], &self.in_r[..dsp_frames]);
+        let right: &[f32] = if stereo { right_feed } else { left };
+        Self::write_block(
+            bridge,
+            self.collected,
+            &OutgoingBlock {
+                kind: protocol::SLOT_AUDIO,
+                host_frames: frames_u32,
+                os_factor,
+                sample_rate,
+                left,
+                right,
+                transport,
+                batch,
+            },
+        )
+    }
 }
 
 impl PluginAudioProcessorParams for ZfxAudioProcessor<'_> {
@@ -1346,14 +1648,16 @@ impl PluginAudioProcessorParams for ZfxAudioProcessor<'_> {
         input_parameter_changes: &InputEvents,
         output_parameter_changes: &mut OutputEvents,
     ) {
-        for (id, val) in input_parameter_changes.into_iter().filter_map(|event| {
-            match event.as_core_event() {
-                Some(CoreEventSpace::ParamValue(p)) => {
-                    p.param_id().map(|id| (id.get(), p.value()))
-                }
-                _ => None,
-            }
-        }) {
+        for (id, val) in
+            input_parameter_changes
+                .into_iter()
+                .filter_map(|event| match event.as_core_event() {
+                    Some(CoreEventSpace::ParamValue(p)) => {
+                        p.param_id().map(|id| (id.get(), p.value()))
+                    }
+                    _ => None,
+                })
+        {
             let _ = self.shared.param_values.set(id, val);
             #[cfg(feature = "feat_oversampling")]
             match id {
@@ -1542,14 +1846,17 @@ impl<'a> PluginAudioProcessor<'a, ZfxShared, ZfxMainThread<'a>> for ZfxAudioProc
 
         // 1. Process parameter automation changes
         {
-            for (id, val) in events.input.into_iter().filter_map(|event| {
-                match event.as_core_event() {
-                    Some(CoreEventSpace::ParamValue(p)) => {
-                        p.param_id().map(|id| (id.get(), p.value()))
-                    }
-                    _ => None,
-                }
-            }) {
+            for (id, val) in
+                events
+                    .input
+                    .into_iter()
+                    .filter_map(|event| match event.as_core_event() {
+                        Some(CoreEventSpace::ParamValue(p)) => {
+                            p.param_id().map(|id| (id.get(), p.value()))
+                        }
+                        _ => None,
+                    })
+            {
                 let _ = self.shared.param_values.set(id, val);
                 #[cfg(feature = "feat_oversampling")]
                 match id {
@@ -1564,7 +1871,6 @@ impl<'a> PluginAudioProcessor<'a, ZfxShared, ZfxMainThread<'a>> for ZfxAudioProc
                     _ => {}
                 }
             }
-
         }
 
         let batch = self.gather_params();
@@ -1987,7 +2293,8 @@ impl clack_plugin::entry::DefaultPluginFactory for ZfxBootstrapPlugin {
                 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
             };
             use windows_sys::Win32::System::Threading::{
-                CreateProcessA, PROCESS_INFORMATION, STARTF_USESHOWWINDOW, STARTUPINFOA,
+                CreateProcessA, SetPriorityClass, SetThreadPriority, HIGH_PRIORITY_CLASS,
+                PROCESS_INFORMATION, STARTF_USESHOWWINDOW, STARTUPINFOA, THREAD_PRIORITY_HIGHEST,
             };
 
             let temp_dir = std::env::temp_dir().join("ZoomZFX");
@@ -2076,8 +2383,12 @@ impl clack_plugin::entry::DefaultPluginFactory for ZfxBootstrapPlugin {
                     AssignProcessToJobObject(job, pi.hProcess);
                 }
             }
-            // SAFETY: Closing child worker primary thread handle as we do not manage thread scheduling directly.
+            // Prefer the DSP worker over UI threads. Critical under Wine where
+            // WoW64 scheduling otherwise lets every wait_done miss the 10% budget.
+            // SAFETY: `pi` handles are valid until closed below.
             unsafe {
+                SetPriorityClass(pi.hProcess, HIGH_PRIORITY_CLASS);
+                SetThreadPriority(pi.hThread, THREAD_PRIORITY_HIGHEST);
                 CloseHandle(pi.hThread);
             }
             (pi.hProcess, job)
@@ -2331,6 +2642,8 @@ impl clack_plugin::entry::DefaultPluginFactory for ZfxBootstrapPlugin {
             shared,
             host,
             gui_window: std::cell::RefCell::new(None),
+            gui_scale: std::cell::Cell::new(1.0),
+            gui_scale_from_host: std::cell::Cell::new(false),
         })
     }
 }
@@ -2414,7 +2727,11 @@ mod tests {
             let is_on = (cur_val.round() as u32) == target_idx;
             if (max_val - min_val - 1.0).abs() < 1e-4 {
                 if is_on {
-                    if target_idx == 0 { max_val } else { min_val }
+                    if target_idx == 0 {
+                        max_val
+                    } else {
+                        min_val
+                    }
                 } else {
                     f64::from(target_idx)
                 }
@@ -2446,12 +2763,28 @@ mod tests {
         };
 
         // On Rhythm (0.0): Rhythm LED is lit (frame 1), Lead LED is unlit (frame 0)
-        assert_eq!(compute_frame(0.0, 0), 1, "Rhythm LED should glow on Rhythm channel");
-        assert_eq!(compute_frame(0.0, 1), 0, "Lead LED should be dark on Rhythm channel");
+        assert_eq!(
+            compute_frame(0.0, 0),
+            1,
+            "Rhythm LED should glow on Rhythm channel"
+        );
+        assert_eq!(
+            compute_frame(0.0, 1),
+            0,
+            "Lead LED should be dark on Rhythm channel"
+        );
 
         // On Lead (1.0): Rhythm LED is unlit (frame 0), Lead LED is lit (frame 1)
-        assert_eq!(compute_frame(1.0, 0), 0, "Rhythm LED should be dark on Lead channel");
-        assert_eq!(compute_frame(1.0, 1), 1, "Lead LED should glow on Lead channel");
+        assert_eq!(
+            compute_frame(1.0, 0),
+            0,
+            "Rhythm LED should be dark on Lead channel"
+        );
+        assert_eq!(
+            compute_frame(1.0, 1),
+            1,
+            "Lead LED should glow on Lead channel"
+        );
     }
 
     #[test]
@@ -2460,6 +2793,90 @@ mod tests {
         let ctrl: Ctrl = quick_xml::de::from_str(xml).unwrap();
         assert_eq!(ctrl.center_x, Some(24.0));
         assert_eq!(ctrl.center_y, Some(23.0));
+        assert!(!ctrl.init_when_ctrl_click);
+        assert!(ctrl.collision_areas.area.is_empty());
+        assert!(ctrl.prm2.is_none());
+    }
+
+    fn asset_layout(name: &str) -> EfxTypeInfo {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("assets")
+            .join(name)
+            .join("EfxType.xml");
+        let xml = fs::read_to_string(&path).unwrap_or_else(|_| panic!("missing {path:?}"));
+        quick_xml::de::from_str(&xml).unwrap_or_else(|err| panic!("parse {path:?}: {err}"))
+    }
+
+    // Requires local BYOA faceplates under `zfx-bootstrap/assets/` (not shipped).
+    #[test]
+    #[ignore = "needs extracted Zoom ZFX assets (BYOA)"]
+    fn faceplate_fields_parse_from_real_assets() {
+        let vibrato = asset_layout("Vibrato");
+        let ctrls = vibrato.ctrls.expect("Vibrato controls").ctrl;
+        let foot = ctrls
+            .iter()
+            .find(|ctrl| ctrl.type_tag == "PushKey")
+            .expect("footswitch");
+        assert_eq!(foot.collision_areas.area.len(), 2);
+        assert!(foot.contains_point(233.0 + 10.0, 52.0 + 10.0));
+        assert!(foot.contains_point(206.0 + 10.0, 278.0 + 10.0));
+        assert!(!foot.contains_point(220.0, 150.0));
+        let linked = ctrls
+            .iter()
+            .find(|ctrl| !ctrl.edits_when_edited().is_empty())
+            .expect("SetWhenEdited");
+        assert_eq!(linked.edits_when_edited(), vec![(4, 0.0)]);
+
+        let eq = asset_layout("EQ");
+        let sliders = eq.ctrls.expect("EQ controls").ctrl;
+        assert!(sliders.iter().any(|ctrl| ctrl.init_when_ctrl_click));
+
+        let hartke = asset_layout("HRT3500");
+        let bands = hartke.ctrls.expect("HRT3500 controls").ctrl;
+        let comp = bands
+            .iter()
+            .find(|ctrl| ctrl.on_if_not_min)
+            .expect("comp LED");
+        assert!(comp.led_is_on(1.0, 0.0, 10.0));
+        assert!(!comp.led_is_on(0.0, 0.0, 10.0));
+        let fader = bands
+            .iter()
+            .find(|ctrl| ctrl.prm2.is_some())
+            .expect("led slider");
+        assert_eq!(fader.prm2, Some(7));
+        assert_eq!(fader.type_tag, "LedSlider");
+
+        let metal = asset_layout("Metal_World");
+        let knobs = metal.ctrls.expect("Metal_World controls").ctrl;
+        let circle = knobs
+            .iter()
+            .find(|ctrl| {
+                ctrl.collision_areas
+                    .area
+                    .iter()
+                    .any(|area| area.shape.eq_ignore_ascii_case("circle"))
+            })
+            .expect("circle knob");
+        assert!(circle.contains_point(113.0 + 19.0, 82.0 + 20.0));
+        assert!(!circle.contains_point(113.0 + 19.0, 82.0 + 20.0 + 20.0));
+    }
+
+    #[test]
+    fn prm2_image_index_matches_the_scaler() {
+        assert_eq!(Ctrl::prm2_image_index(7, 0, 10), 0);
+        assert_eq!(Ctrl::prm2_image_index(7, 5, 10), 3);
+        assert_eq!(Ctrl::prm2_image_index(7, 10, 10), 6);
+        assert_eq!(Ctrl::prm2_image_index(7, 4, 0), 0);
+    }
+
+    #[test]
+    fn empty_faceplate_tags_stay_absent() {
+        let xml = r#"<Ctrl index="1" prm="2"><Type>Knob</Type><Img>Knob</Img><Delta /><PosX>1</PosX><PosY>2</PosY><Width>3</Width><Height>4</Height><CenterX /><CenterY /><InitWhenCtrlClick /><OnIfNotMin /></Ctrl>"#;
+        let ctrl: Ctrl = quick_xml::de::from_str(xml).unwrap();
+        assert!(ctrl.center_x.is_none());
+        assert!(!ctrl.init_when_ctrl_click);
+        assert!(!ctrl.on_if_not_min);
+        assert!(ctrl.edits_when_edited().is_empty());
     }
 
     #[test]
@@ -2544,7 +2961,8 @@ mod tests {
         assert_eq!(parsed_ext.os_mode, 2);
         assert_eq!(parsed_ext.os_phase, 1);
 
-        let parsed_entries = <[ZfxStateParamEntry] as zerocopy::FromBytes>::ref_from_bytes(rest).unwrap();
+        let parsed_entries =
+            <[ZfxStateParamEntry] as zerocopy::FromBytes>::ref_from_bytes(rest).unwrap();
         assert_eq!(parsed_entries.len(), 3);
         assert_eq!(parsed_entries[0].id.get(), 0);
         assert_eq!(parsed_entries[0].val.get(), 1.0);
@@ -2554,5 +2972,3 @@ mod tests {
         assert_eq!(parsed_entries[2].val.get(), 1.0);
     }
 }
-
-

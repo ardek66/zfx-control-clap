@@ -56,9 +56,7 @@ impl IpcTimingStats {
         Self {
             write: AtomicU32::new(0),
             read: AtomicU32::new(0),
-            slots: std::array::from_fn(|_| {
-                std::cell::UnsafeCell::new(IpcWaitSample::default())
-            }),
+            slots: std::array::from_fn(|_| std::cell::UnsafeCell::new(IpcWaitSample::default())),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             sum_wait_us: AtomicU64::new(0),
@@ -101,7 +99,10 @@ impl IpcTimingStats {
                 .store(write.wrapping_sub(RING_CAP as u32), Ordering::Relaxed);
         }
         self.dirty.store(true, Ordering::Release);
-        let n = self.since_log.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        let n = self
+            .since_log
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
         if n >= LOG_EVERY_N {
             self.since_log.store(0, Ordering::Relaxed);
             true

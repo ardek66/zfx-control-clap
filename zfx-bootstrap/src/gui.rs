@@ -6,10 +6,29 @@
 )]
 
 use crate::{EfxTypeInfo, GuiParamEvent, PluginParamDef, ZfxMainThread};
-use clack_extensions::gui::{GuiConfiguration, GuiSize, PluginGuiImpl, Window};
+use clack_extensions::gui::{GuiConfiguration, GuiSize, HostGui, PluginGuiImpl, Window};
 use clack_plugin::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
+
+fn scale_to_physical_size(width: f64, height: f64, scale: f64) -> GuiSize {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    GuiSize {
+        width: (width * scale).round().max(1.0) as u32,
+        height: (height * scale).round().max(1.0) as u32,
+    }
+}
+
+impl ZfxMainThread<'_> {
+    fn physical_gui_size(&self) -> GuiSize {
+        let (width, height) = get_window_size(self.shared.layout.as_ref());
+        scale_to_physical_size(width, height, self.gui_scale.get())
+    }
+}
 
 struct ClapWindowWrapper(u64);
 
@@ -160,6 +179,113 @@ pub fn load_texture(ctx: &egui::Context, name: &str, bytes: &[u8]) -> Option<egu
     let color_image =
         egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_flat_samples().as_slice());
     Some(ctx.load_texture(name, color_image, egui::TextureOptions::LINEAR))
+}
+
+fn sprite_rect(ctrl: &crate::Ctrl) -> egui::Rect {
+    egui::Rect::from_min_size(
+        egui::pos2(ctrl.pos_x, ctrl.pos_y),
+        egui::vec2(ctrl.width, ctrl.height),
+    )
+}
+
+fn collision_widget_rect(ctrl: &crate::Ctrl, area: &crate::CollisionArea) -> Option<egui::Rect> {
+    if area.shape.eq_ignore_ascii_case("circle") {
+        let radius = area.radius?;
+        let cx = ctrl.center_x.unwrap_or(ctrl.width * 0.5);
+        let cy = ctrl.center_y.unwrap_or(ctrl.height * 0.5);
+        return Some(egui::Rect::from_center_size(
+            egui::pos2(ctrl.pos_x + cx, ctrl.pos_y + cy),
+            egui::vec2(radius * 2.0, radius * 2.0),
+        ));
+    }
+    let rect = area.rect.as_ref()?;
+    Some(egui::Rect::from_min_size(
+        egui::pos2(rect.x, rect.y),
+        egui::vec2(rect.width, rect.height),
+    ))
+}
+
+/// Hit widgets. Collision shapes are allocated individually so the gap between
+/// a footswitch and its remote LED does not steal clicks. Painting stays on
+/// the sprite rectangle.
+fn allocate_control(ui: &mut egui::Ui, ctrl: &crate::Ctrl, sense: egui::Sense) -> egui::Response {
+    if ctrl.collision_areas.area.is_empty() {
+        return ui.allocate_rect(sprite_rect(ctrl), sense);
+    }
+    let mut combined: Option<egui::Response> = None;
+    for area in &ctrl.collision_areas.area {
+        let Some(rect) = collision_widget_rect(ctrl, area) else {
+            continue;
+        };
+        let response = ui.allocate_rect(rect, sense);
+        combined = Some(match combined {
+            None => response,
+            Some(previous) => previous.union(response),
+        });
+    }
+    combined.unwrap_or_else(|| ui.allocate_rect(sprite_rect(ctrl), sense))
+}
+
+fn control_event_hits(ctrl: &crate::Ctrl, response: &egui::Response) -> bool {
+    if ctrl.collision_areas.area.is_empty() {
+        return true;
+    }
+    match response
+        .interact_pointer_pos()
+        .or_else(|| response.hover_pos())
+    {
+        Some(pos) => ctrl.contains_point(pos.x, pos.y),
+        None => ctrl
+            .collision_areas
+            .area
+            .iter()
+            .all(|area| !area.shape.eq_ignore_ascii_case("circle")),
+    }
+}
+
+fn push_param_edit(
+    ctrl: &crate::Ctrl,
+    value: f64,
+    updates: &mut Vec<(u32, f64)>,
+    events: &mut Vec<GuiParamEvent>,
+) {
+    updates.push((ctrl.prm, value));
+    events.push(GuiParamEvent::SetValue(ctrl.prm, value));
+    for (id, side) in ctrl.edits_when_edited() {
+        updates.push((id, side));
+        events.push(GuiParamEvent::SetValue(id, side));
+    }
+}
+
+fn push_linked_gesture(ctrl: &crate::Ctrl, events: &mut Vec<GuiParamEvent>, begin: bool) {
+    for (id, _) in ctrl.edits_when_edited() {
+        events.push(if begin {
+            GuiParamEvent::BeginGesture(id)
+        } else {
+            GuiParamEvent::EndGesture(id)
+        });
+    }
+}
+
+fn prm2_frame(
+    ctrl: &crate::Ctrl,
+    cur: f64,
+    min: f64,
+    max: f64,
+    total_frames: usize,
+) -> Option<usize> {
+    let prm2 = ctrl.prm2?;
+    let current = rounded_i32(cur - min);
+    let span = rounded_i32(max - min);
+    let index =
+        usize::try_from(crate::Ctrl::prm2_image_index(prm2, current, span).max(0)).unwrap_or(0);
+    let last = total_frames.saturating_sub(1);
+    Some(index.min(last))
+}
+
+fn rounded_i32(value: f64) -> i32 {
+    let clamped = value.clamp(f64::from(i32::MIN), f64::from(i32::MAX));
+    clamped.round() as i32
 }
 
 // ---------------------------------------------------------------------------
@@ -343,9 +469,13 @@ impl ZfxApp {
     #[cfg(feature = "feat_oversampling")]
     #[allow(clippy::too_many_lines)]
     fn render_oversampling_badge(&self, ui: &mut egui::Ui, pos: egui::Pos2) {
-        let cur_u8 = self.oversampling_mode.load(std::sync::atomic::Ordering::Acquire);
+        let cur_u8 = self
+            .oversampling_mode
+            .load(std::sync::atomic::Ordering::Acquire);
         let cur_mode = crate::resampler::OversamplingMode::from_u8(cur_u8);
-        let cur_phase_u8 = self.oversampling_phase.load(std::sync::atomic::Ordering::Acquire);
+        let cur_phase_u8 = self
+            .oversampling_phase
+            .load(std::sync::atomic::Ordering::Acquire);
         let cur_phase = crate::resampler::OversamplingPhase::from_u8(cur_phase_u8);
 
         let mode_w = 90.0;
@@ -413,7 +543,8 @@ impl ZfxApp {
 
             if resp.clicked() && !is_selected {
                 let mode_val = f64::from(m.to_u8());
-                self.oversampling_mode.store(m.to_u8(), std::sync::atomic::Ordering::Release);
+                self.oversampling_mode
+                    .store(m.to_u8(), std::sync::atomic::Ordering::Release);
                 let _ = self.param_values.set(crate::PARAM_OVERSAMPLING, mode_val);
                 if let Ok(mut evs) = self.gui_events.lock() {
                     evs.push(GuiParamEvent::BeginGesture(crate::PARAM_OVERSAMPLING));
@@ -511,11 +642,19 @@ impl ZfxApp {
 
             if resp.clicked() && !is_selected {
                 let phase_val = f64::from(p.to_u8());
-                self.oversampling_phase.store(p.to_u8(), std::sync::atomic::Ordering::Release);
-                let _ = self.param_values.set(crate::PARAM_OVERSAMPLING_METHOD, phase_val);
+                self.oversampling_phase
+                    .store(p.to_u8(), std::sync::atomic::Ordering::Release);
+                let _ = self
+                    .param_values
+                    .set(crate::PARAM_OVERSAMPLING_METHOD, phase_val);
                 if let Ok(mut evs) = self.gui_events.lock() {
-                    evs.push(GuiParamEvent::BeginGesture(crate::PARAM_OVERSAMPLING_METHOD));
-                    evs.push(GuiParamEvent::SetValue(crate::PARAM_OVERSAMPLING_METHOD, phase_val));
+                    evs.push(GuiParamEvent::BeginGesture(
+                        crate::PARAM_OVERSAMPLING_METHOD,
+                    ));
+                    evs.push(GuiParamEvent::SetValue(
+                        crate::PARAM_OVERSAMPLING_METHOD,
+                        phase_val,
+                    ));
                     evs.push(GuiParamEvent::EndGesture(crate::PARAM_OVERSAMPLING_METHOD));
                 }
             }
@@ -578,6 +717,25 @@ pub fn get_window_size(layout: Option<&EfxTypeInfo>) -> (f64, f64) {
     }
 }
 
+#[cfg(test)]
+mod scale_tests {
+    use super::scale_to_physical_size;
+
+    #[test]
+    fn physical_size_applies_host_scale() {
+        let size = scale_to_physical_size(400.0, 300.0, 2.0);
+        assert_eq!(size.width, 800);
+        assert_eq!(size.height, 600);
+    }
+
+    #[test]
+    fn physical_size_rejects_non_finite_scale() {
+        let size = scale_to_physical_size(400.0, 300.0, f64::NAN);
+        assert_eq!(size.width, 400);
+        assert_eq!(size.height, 300);
+    }
+}
+
 impl egui_baseview::App for ZfxApp {
     fn build(
         &mut self,
@@ -603,9 +761,9 @@ impl egui_baseview::App for ZfxApp {
             .layout
             .as_ref()
             .is_some_and(|l| l.ctrls.as_ref().is_some_and(|c| !c.ctrl.is_empty()));
-        let is_cabinet =
-            (cat == "cabinet" || self.layout.as_ref().is_some_and(|l| l.total.width > 1000.0))
-                && !has_controls;
+        let is_cabinet = (cat == "cabinet"
+            || self.layout.as_ref().is_some_and(|l| l.total.width > 1000.0))
+            && !has_controls;
         #[cfg(feature = "feat_mic_ui")]
         let is_mic = cat == "mic" || self.layout.as_ref().is_some_and(|l| l.total.width <= 100.0);
 
@@ -1037,14 +1195,18 @@ impl egui_baseview::App for ZfxApp {
             let mut param_updates: Vec<(u32, f64)> = Vec::new();
             let mut new_gui_events: Vec<GuiParamEvent> = Vec::new();
 
-            // Sort controls so discrete click targets (buttons, toggles, switches)
-            // are evaluated before larger overlapping bounding boxes (knobs, faders).
-            // This guarantees that buttons with precise hit targets take click precedence
-            // over the transparent corner margins of adjacent circular knobs.
+            // Buttons stay under knobs so a knob's square does not cover a neighboring
+            // switch. Controls that publish collision shapes are allocated last: a
+            // footswitch LED lives outside the switch sprite, and that shape has to
+            // sit above the Led widget drawn on the same pixels.
             let mut sorted_ctrls: Vec<&crate::Ctrl> = ctrls.ctrl.iter().collect();
-            sorted_ctrls.sort_by_key(|c| match c.type_tag.as_str() {
-                "PushKey" | "Toggle" | "ImgKey" | "Tap" | "IncKey" | "NInputKey" => 0,
-                _ => 1,
+            sorted_ctrls.sort_by_key(|c| {
+                let on_top = u8::from(!c.collision_areas.area.is_empty());
+                let family = match c.type_tag.as_str() {
+                    "PushKey" | "Toggle" | "ImgKey" | "Tap" | "IncKey" | "NInputKey" => 0u8,
+                    _ => 1u8,
+                };
+                (on_top, family)
             });
 
             for ctrl in sorted_ctrls {
@@ -1085,15 +1247,18 @@ impl egui_baseview::App for ZfxApp {
 
                 match type_name {
                     "Knob" => {
-                        let response = ui.allocate_rect(ctrl_rect, egui::Sense::click_and_drag());
+                        let response = allocate_control(ui, ctrl, egui::Sense::click_and_drag());
+                        let hits = control_event_hits(ctrl, &response);
 
-                        if response.drag_started() && self.active_gestures.insert(prm) {
+                        if response.drag_started() && hits && self.active_gestures.insert(prm) {
                             new_gui_events.push(GuiParamEvent::BeginGesture(prm));
+                            push_linked_gesture(ctrl, &mut new_gui_events, true);
                         }
 
-                        if response.dragged() {
+                        if response.dragged() && (hits || self.active_gestures.contains(&prm)) {
                             if self.active_gestures.insert(prm) {
                                 new_gui_events.push(GuiParamEvent::BeginGesture(prm));
+                                push_linked_gesture(ctrl, &mut new_gui_events, true);
                             }
                             let drag_delta = f64::from(-response.drag_delta().y);
                             let speed = if ui.input(|i| i.modifiers.shift) {
@@ -1103,25 +1268,35 @@ impl egui_baseview::App for ZfxApp {
                             };
                             let delta = drag_delta * speed * ((max_val - min_val) / 100.0);
                             let new_val = (cur_val + delta).clamp(min_val, max_val);
-                            param_updates.push((prm, new_val));
-                            new_gui_events.push(GuiParamEvent::SetValue(prm, new_val));
+                            push_param_edit(ctrl, new_val, &mut param_updates, &mut new_gui_events);
                         }
 
                         if response.drag_stopped() && self.active_gestures.remove(&prm) {
                             new_gui_events.push(GuiParamEvent::EndGesture(prm));
+                            push_linked_gesture(ctrl, &mut new_gui_events, false);
                         }
 
-                        if response.double_clicked() {
+                        if ctrl.init_when_ctrl_click && response.clicked() && hits {
                             if !self.active_gestures.contains(&prm) {
                                 new_gui_events.push(GuiParamEvent::BeginGesture(prm));
+                                push_linked_gesture(ctrl, &mut new_gui_events, true);
                             }
-                            param_updates.push((prm, def_val));
-                            new_gui_events.push(GuiParamEvent::SetValue(prm, def_val));
+                            push_param_edit(ctrl, def_val, &mut param_updates, &mut new_gui_events);
                             new_gui_events.push(GuiParamEvent::EndGesture(prm));
+                            push_linked_gesture(ctrl, &mut new_gui_events, false);
+                            self.active_gestures.remove(&prm);
+                        } else if response.double_clicked() && hits {
+                            if !self.active_gestures.contains(&prm) {
+                                new_gui_events.push(GuiParamEvent::BeginGesture(prm));
+                                push_linked_gesture(ctrl, &mut new_gui_events, true);
+                            }
+                            push_param_edit(ctrl, def_val, &mut param_updates, &mut new_gui_events);
+                            new_gui_events.push(GuiParamEvent::EndGesture(prm));
+                            push_linked_gesture(ctrl, &mut new_gui_events, false);
                             self.active_gestures.remove(&prm);
                         }
 
-                        if response.hovered() {
+                        if response.hovered() && hits {
                             let scroll_y = f64::from(ui.input(|i| i.smooth_scroll_delta.y));
                             if scroll_y.abs() > 0.01 {
                                 let step_scale = if ui.input(|i| i.modifiers.shift) {
@@ -1133,10 +1308,16 @@ impl egui_baseview::App for ZfxApp {
                                 let new_val = (cur_val + step).clamp(min_val, max_val);
                                 if !self.active_gestures.contains(&prm) {
                                     new_gui_events.push(GuiParamEvent::BeginGesture(prm));
+                                    push_linked_gesture(ctrl, &mut new_gui_events, true);
                                 }
-                                param_updates.push((prm, new_val));
-                                new_gui_events.push(GuiParamEvent::SetValue(prm, new_val));
+                                push_param_edit(
+                                    ctrl,
+                                    new_val,
+                                    &mut param_updates,
+                                    &mut new_gui_events,
+                                );
                                 new_gui_events.push(GuiParamEvent::EndGesture(prm));
+                                push_linked_gesture(ctrl, &mut new_gui_events, false);
                                 self.active_gestures.remove(&prm);
                             }
                         }
@@ -1161,20 +1342,23 @@ impl egui_baseview::App for ZfxApp {
                     }
 
                     "Slider" | "LedSlider" => {
-                        let response = ui.allocate_rect(ctrl_rect, egui::Sense::click_and_drag());
+                        let response = allocate_control(ui, ctrl, egui::Sense::click_and_drag());
+                        let hits = control_event_hits(ctrl, &response);
                         let is_vertical = ctrl.height >= ctrl.width;
                         let sl_w = ctrl.sl_width.unwrap_or(ctrl.width);
                         let sl_h =
                             ctrl.sl_height
                                 .unwrap_or(if is_vertical { 20.0 } else { ctrl.height });
 
-                        if response.drag_started() && self.active_gestures.insert(prm) {
+                        if response.drag_started() && hits && self.active_gestures.insert(prm) {
                             new_gui_events.push(GuiParamEvent::BeginGesture(prm));
+                            push_linked_gesture(ctrl, &mut new_gui_events, true);
                         }
 
-                        if response.dragged() {
+                        if response.dragged() && (hits || self.active_gestures.contains(&prm)) {
                             if self.active_gestures.insert(prm) {
                                 new_gui_events.push(GuiParamEvent::BeginGesture(prm));
+                                push_linked_gesture(ctrl, &mut new_gui_events, true);
                             }
                             let speed = if ui.input(|i| i.modifiers.shift) {
                                 0.15
@@ -1191,25 +1375,35 @@ impl egui_baseview::App for ZfxApp {
                                 drag_delta * speed * ((max_val - min_val) / track_len)
                             };
                             let new_val = (cur_val + delta).clamp(min_val, max_val);
-                            param_updates.push((prm, new_val));
-                            new_gui_events.push(GuiParamEvent::SetValue(prm, new_val));
+                            push_param_edit(ctrl, new_val, &mut param_updates, &mut new_gui_events);
                         }
 
                         if response.drag_stopped() && self.active_gestures.remove(&prm) {
                             new_gui_events.push(GuiParamEvent::EndGesture(prm));
+                            push_linked_gesture(ctrl, &mut new_gui_events, false);
                         }
 
-                        if response.double_clicked() {
+                        if ctrl.init_when_ctrl_click && response.clicked() && hits {
                             if !self.active_gestures.contains(&prm) {
                                 new_gui_events.push(GuiParamEvent::BeginGesture(prm));
+                                push_linked_gesture(ctrl, &mut new_gui_events, true);
                             }
-                            param_updates.push((prm, def_val));
-                            new_gui_events.push(GuiParamEvent::SetValue(prm, def_val));
+                            push_param_edit(ctrl, def_val, &mut param_updates, &mut new_gui_events);
                             new_gui_events.push(GuiParamEvent::EndGesture(prm));
+                            push_linked_gesture(ctrl, &mut new_gui_events, false);
+                            self.active_gestures.remove(&prm);
+                        } else if response.double_clicked() && hits {
+                            if !self.active_gestures.contains(&prm) {
+                                new_gui_events.push(GuiParamEvent::BeginGesture(prm));
+                                push_linked_gesture(ctrl, &mut new_gui_events, true);
+                            }
+                            push_param_edit(ctrl, def_val, &mut param_updates, &mut new_gui_events);
+                            new_gui_events.push(GuiParamEvent::EndGesture(prm));
+                            push_linked_gesture(ctrl, &mut new_gui_events, false);
                             self.active_gestures.remove(&prm);
                         }
 
-                        if response.hovered() {
+                        if response.hovered() && hits {
                             let scroll_y = f64::from(ui.input(|i| i.smooth_scroll_delta.y));
                             if scroll_y.abs() > 0.01 {
                                 let step_scale = if ui.input(|i| i.modifiers.shift) {
@@ -1221,10 +1415,16 @@ impl egui_baseview::App for ZfxApp {
                                 let new_val = (cur_val + step).clamp(min_val, max_val);
                                 if !self.active_gestures.contains(&prm) {
                                     new_gui_events.push(GuiParamEvent::BeginGesture(prm));
+                                    push_linked_gesture(ctrl, &mut new_gui_events, true);
                                 }
-                                param_updates.push((prm, new_val));
-                                new_gui_events.push(GuiParamEvent::SetValue(prm, new_val));
+                                push_param_edit(
+                                    ctrl,
+                                    new_val,
+                                    &mut param_updates,
+                                    &mut new_gui_events,
+                                );
                                 new_gui_events.push(GuiParamEvent::EndGesture(prm));
+                                push_linked_gesture(ctrl, &mut new_gui_events, false);
                                 self.active_gestures.remove(&prm);
                             }
                         }
@@ -1252,11 +1452,12 @@ impl egui_baseview::App for ZfxApp {
                             )
                         };
 
-                        let fader_frame = match total_frames {
-                            0 | 1 => 0,
-                            2 => usize::from(response.dragged() || response.hovered()),
-                            _ => frame_idx,
-                        };
+                        let fader_frame = prm2_frame(ctrl, cur_val, min_val, max_val, total_frames)
+                            .unwrap_or(match total_frames {
+                                0 | 1 => 0,
+                                2 => usize::from(response.dragged() || response.hovered()),
+                                _ => frame_idx,
+                            });
 
                         if let Some(tex) =
                             self.get_or_load_frame_texture(&ctx, &ctrl.img, fader_frame)
@@ -1276,44 +1477,50 @@ impl egui_baseview::App for ZfxApp {
                     "PushKey" | "Toggle" => {
                         let is_sub = ctrl.sub_ctrl == Some(1);
                         let response = if is_sub {
-                            ui.allocate_rect(ctrl_rect, egui::Sense::hover())
+                            allocate_control(ui, ctrl, egui::Sense::hover())
                         } else {
-                            ui.allocate_rect(ctrl_rect, egui::Sense::click())
+                            allocate_control(ui, ctrl, egui::Sense::click())
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                         };
+                        let hits = control_event_hits(ctrl, &response);
 
                         let is_on = ctrl.param_of_index.map_or_else(
                             || cur_val >= min_val.midpoint(max_val),
                             |target_idx| (cur_val.round() as u32) == target_idx,
                         );
 
-                        if !is_sub && response.clicked() {
-                            let new_val = ctrl.param_of_index.map_or_else(
-                                || if is_on { min_val } else { max_val },
-                                |target_idx| {
-                                    // For a 2-state parameter (e.g. Rhythm vs Lead, min 0 max 1):
-                                    // If already active and clicked, toggle to the opposite channel.
-                                    // If inactive and clicked, activate this channel.
-                                    if (max_val - min_val - 1.0).abs() < 1e-4 {
-                                        if is_on {
-                                            if target_idx == 0 {
-                                                max_val
+                        if !is_sub && response.clicked() && hits {
+                            let new_val = if ctrl.init_when_ctrl_click {
+                                def_val
+                            } else {
+                                ctrl.param_of_index.map_or_else(
+                                    || if is_on { min_val } else { max_val },
+                                    |target_idx| {
+                                        // For a 2-state parameter (e.g. Rhythm vs Lead, min 0 max 1):
+                                        // If already active and clicked, toggle to the opposite channel.
+                                        // If inactive and clicked, activate this channel.
+                                        if (max_val - min_val - 1.0).abs() < 1e-4 {
+                                            if is_on {
+                                                if target_idx == 0 {
+                                                    max_val
+                                                } else {
+                                                    min_val
+                                                }
                                             } else {
-                                                min_val
+                                                f64::from(target_idx)
                                             }
                                         } else {
                                             f64::from(target_idx)
                                         }
-                                    } else {
-                                        f64::from(target_idx)
-                                    }
-                                },
-                            );
+                                    },
+                                )
+                            };
                             let _ = self.param_values.set(prm, new_val);
                             new_gui_events.push(GuiParamEvent::BeginGesture(prm));
-                            param_updates.push((prm, new_val));
-                            new_gui_events.push(GuiParamEvent::SetValue(prm, new_val));
+                            push_linked_gesture(ctrl, &mut new_gui_events, true);
+                            push_param_edit(ctrl, new_val, &mut param_updates, &mut new_gui_events);
                             new_gui_events.push(GuiParamEvent::EndGesture(prm));
+                            push_linked_gesture(ctrl, &mut new_gui_events, false);
                         }
 
                         let state_frame = match total_frames {
@@ -1350,15 +1557,21 @@ impl egui_baseview::App for ZfxApp {
                     }
 
                     "Tap" => {
-                        let response = ui
-                            .allocate_rect(ctrl_rect, egui::Sense::click())
+                        let response = allocate_control(ui, ctrl, egui::Sense::click())
                             .on_hover_cursor(egui::CursorIcon::PointingHand);
-                        if response.clicked() {
-                            let _ = self.param_values.set(prm, max_val);
+                        let hits = control_event_hits(ctrl, &response);
+                        if response.clicked() && hits {
+                            let new_val = if ctrl.init_when_ctrl_click {
+                                def_val
+                            } else {
+                                max_val
+                            };
+                            let _ = self.param_values.set(prm, new_val);
                             new_gui_events.push(GuiParamEvent::BeginGesture(prm));
-                            param_updates.push((prm, max_val));
-                            new_gui_events.push(GuiParamEvent::SetValue(prm, max_val));
+                            push_linked_gesture(ctrl, &mut new_gui_events, true);
+                            push_param_edit(ctrl, new_val, &mut param_updates, &mut new_gui_events);
                             new_gui_events.push(GuiParamEvent::EndGesture(prm));
+                            push_linked_gesture(ctrl, &mut new_gui_events, false);
                         }
 
                         let tap_frame =
@@ -1384,28 +1597,42 @@ impl egui_baseview::App for ZfxApp {
                     }
 
                     "ImgKey" | "ImgPrm" => {
-                        let response = ui
-                            .allocate_rect(ctrl_rect, egui::Sense::click())
+                        let response = allocate_control(ui, ctrl, egui::Sense::click())
                             .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        let hits = control_event_hits(ctrl, &response);
                         let steps = total_frames.max(2);
                         let cur_step =
                             ((norm * (steps - 1) as f64).round() as usize).min(steps - 1);
 
-                        let step_delta = match (response.clicked(), response.secondary_clicked()) {
-                            (true, _) => Some(1),
-                            (false, true) => Some(steps - 1),
-                            (false, false) => None,
+                        let step_delta = if !hits {
+                            None
+                        } else if ctrl.init_when_ctrl_click && response.clicked() {
+                            None
+                        } else {
+                            match (response.clicked(), response.secondary_clicked()) {
+                                (true, _) => Some(1),
+                                (false, true) => Some(steps - 1),
+                                (false, false) => None,
+                            }
                         };
 
-                        if let Some(delta) = step_delta {
+                        if ctrl.init_when_ctrl_click && response.clicked() && hits {
+                            let _ = self.param_values.set(prm, def_val);
+                            new_gui_events.push(GuiParamEvent::BeginGesture(prm));
+                            push_linked_gesture(ctrl, &mut new_gui_events, true);
+                            push_param_edit(ctrl, def_val, &mut param_updates, &mut new_gui_events);
+                            new_gui_events.push(GuiParamEvent::EndGesture(prm));
+                            push_linked_gesture(ctrl, &mut new_gui_events, false);
+                        } else if let Some(delta) = step_delta {
                             let next_step = (cur_step + delta) % steps;
                             let new_val = (next_step as f64 / (steps - 1) as f64)
                                 .mul_add(max_val - min_val, min_val);
                             let _ = self.param_values.set(prm, new_val);
                             new_gui_events.push(GuiParamEvent::BeginGesture(prm));
-                            param_updates.push((prm, new_val));
-                            new_gui_events.push(GuiParamEvent::SetValue(prm, new_val));
+                            push_linked_gesture(ctrl, &mut new_gui_events, true);
+                            push_param_edit(ctrl, new_val, &mut param_updates, &mut new_gui_events);
                             new_gui_events.push(GuiParamEvent::EndGesture(prm));
+                            push_linked_gesture(ctrl, &mut new_gui_events, false);
                         }
 
                         response.on_hover_ui(|ui| {
@@ -1427,19 +1654,30 @@ impl egui_baseview::App for ZfxApp {
                     }
 
                     "IncKey" | "NInputKey" => {
-                        let response = ui.allocate_rect(ctrl_rect, egui::Sense::click());
-                        if response.clicked() {
-                            let delta = ctrl.delta.map_or(1.0, f64::from);
-                            let raw_next = cur_val + delta;
-                            let next_val = match () {
-                                () if raw_next > max_val => min_val,
-                                () if raw_next < min_val => max_val,
-                                () => raw_next,
+                        let response = allocate_control(ui, ctrl, egui::Sense::click());
+                        let hits = control_event_hits(ctrl, &response);
+                        if response.clicked() && hits {
+                            let next_val = if ctrl.init_when_ctrl_click {
+                                def_val
+                            } else {
+                                let delta = ctrl.delta.map_or(1.0, f64::from);
+                                let raw_next = cur_val + delta;
+                                match () {
+                                    () if raw_next > max_val => min_val,
+                                    () if raw_next < min_val => max_val,
+                                    () => raw_next,
+                                }
                             };
                             new_gui_events.push(GuiParamEvent::BeginGesture(prm));
-                            param_updates.push((prm, next_val));
-                            new_gui_events.push(GuiParamEvent::SetValue(prm, next_val));
+                            push_linked_gesture(ctrl, &mut new_gui_events, true);
+                            push_param_edit(
+                                ctrl,
+                                next_val,
+                                &mut param_updates,
+                                &mut new_gui_events,
+                            );
                             new_gui_events.push(GuiParamEvent::EndGesture(prm));
+                            push_linked_gesture(ctrl, &mut new_gui_events, false);
                         }
 
                         let inc_frame =
@@ -1465,26 +1703,29 @@ impl egui_baseview::App for ZfxApp {
                     }
 
                     "Mic" => {
-                        let response = ui.allocate_rect(ctrl_rect, egui::Sense::drag());
+                        let response = allocate_control(ui, ctrl, egui::Sense::drag());
+                        let hits = control_event_hits(ctrl, &response);
 
-                        if response.drag_started() && self.active_gestures.insert(prm) {
+                        if response.drag_started() && hits && self.active_gestures.insert(prm) {
                             new_gui_events.push(GuiParamEvent::BeginGesture(prm));
+                            push_linked_gesture(ctrl, &mut new_gui_events, true);
                         }
 
-                        if response.dragged() {
+                        if response.dragged() && (hits || self.active_gestures.contains(&prm)) {
                             if self.active_gestures.insert(prm) {
                                 new_gui_events.push(GuiParamEvent::BeginGesture(prm));
+                                push_linked_gesture(ctrl, &mut new_gui_events, true);
                             }
                             let delta_x = f64::from(response.drag_delta().x)
                                 * 0.5
                                 * ((max_val - min_val) / 100.0);
                             let new_val = (cur_val + delta_x).clamp(min_val, max_val);
-                            param_updates.push((prm, new_val));
-                            new_gui_events.push(GuiParamEvent::SetValue(prm, new_val));
+                            push_param_edit(ctrl, new_val, &mut param_updates, &mut new_gui_events);
                         }
 
                         if response.drag_stopped() && self.active_gestures.remove(&prm) {
                             new_gui_events.push(GuiParamEvent::EndGesture(prm));
+                            push_linked_gesture(ctrl, &mut new_gui_events, false);
                         }
 
                         response.on_hover_ui(|ui| {
@@ -1507,29 +1748,34 @@ impl egui_baseview::App for ZfxApp {
                     }
 
                     "Led" | "LedT" => {
-                        let response = ui.allocate_rect(ctrl_rect, egui::Sense::hover());
-                        let is_on = ctrl.param_of_index.map_or_else(
-                            || cur_val >= min_val.midpoint(max_val),
-                            |target_idx| (cur_val.round() as u32) == target_idx,
-                        );
+                        let response = allocate_control(ui, ctrl, egui::Sense::hover());
+                        let is_on = ctrl.led_is_on(cur_val, min_val, max_val);
 
-                        let led_frame = ctrl.param_of_index.map_or_else(
-                            || {
-                                if total_frames == 2 {
-                                    usize::from(is_on)
-                                } else {
-                                    frame_idx
-                                }
-                            },
-                            |target_idx| {
-                                let is_active = (cur_val.round() as u32) == target_idx;
-                                if total_frames <= 1 {
-                                    0
-                                } else {
-                                    usize::from(is_active)
-                                }
-                            },
-                        );
+                        let led_frame = if ctrl.on_if_not_min {
+                            if total_frames <= 1 {
+                                0
+                            } else {
+                                usize::from(is_on).min(total_frames - 1)
+                            }
+                        } else {
+                            ctrl.param_of_index.map_or_else(
+                                || {
+                                    if total_frames == 2 {
+                                        usize::from(is_on)
+                                    } else {
+                                        frame_idx
+                                    }
+                                },
+                                |target_idx| {
+                                    let is_active = (cur_val.round() as u32) == target_idx;
+                                    if total_frames <= 1 {
+                                        0
+                                    } else {
+                                        usize::from(is_active)
+                                    }
+                                },
+                            )
+                        };
 
                         response.on_hover_ui(|ui| {
                             let status = if ctrl.param_of_index.is_some() {
@@ -1560,15 +1806,18 @@ impl egui_baseview::App for ZfxApp {
                     }
 
                     _ => {
-                        let response = ui.allocate_rect(ctrl_rect, egui::Sense::click_and_drag());
+                        let response = allocate_control(ui, ctrl, egui::Sense::click_and_drag());
+                        let hits = control_event_hits(ctrl, &response);
 
-                        if response.drag_started() && self.active_gestures.insert(prm) {
+                        if response.drag_started() && hits && self.active_gestures.insert(prm) {
                             new_gui_events.push(GuiParamEvent::BeginGesture(prm));
+                            push_linked_gesture(ctrl, &mut new_gui_events, true);
                         }
 
-                        if response.dragged() {
+                        if response.dragged() && (hits || self.active_gestures.contains(&prm)) {
                             if self.active_gestures.insert(prm) {
                                 new_gui_events.push(GuiParamEvent::BeginGesture(prm));
+                                push_linked_gesture(ctrl, &mut new_gui_events, true);
                             }
                             let drag_delta = f64::from(-response.drag_delta().y);
                             let speed = if ui.input(|i| i.modifiers.shift) {
@@ -1578,19 +1827,26 @@ impl egui_baseview::App for ZfxApp {
                             };
                             let delta = drag_delta * speed * ((max_val - min_val) / 100.0);
                             let new_val = (cur_val + delta).clamp(min_val, max_val);
-                            param_updates.push((prm, new_val));
-                            new_gui_events.push(GuiParamEvent::SetValue(prm, new_val));
+                            push_param_edit(ctrl, new_val, &mut param_updates, &mut new_gui_events);
                         }
 
                         if response.drag_stopped() && self.active_gestures.remove(&prm) {
                             new_gui_events.push(GuiParamEvent::EndGesture(prm));
+                            push_linked_gesture(ctrl, &mut new_gui_events, false);
                         }
 
-                        if response.double_clicked() {
-                            param_updates.push((prm, def_val));
+                        if ctrl.init_when_ctrl_click && response.clicked() && hits {
                             new_gui_events.push(GuiParamEvent::BeginGesture(prm));
-                            new_gui_events.push(GuiParamEvent::SetValue(prm, def_val));
+                            push_linked_gesture(ctrl, &mut new_gui_events, true);
+                            push_param_edit(ctrl, def_val, &mut param_updates, &mut new_gui_events);
                             new_gui_events.push(GuiParamEvent::EndGesture(prm));
+                            push_linked_gesture(ctrl, &mut new_gui_events, false);
+                        } else if response.double_clicked() && hits {
+                            new_gui_events.push(GuiParamEvent::BeginGesture(prm));
+                            push_linked_gesture(ctrl, &mut new_gui_events, true);
+                            push_param_edit(ctrl, def_val, &mut param_updates, &mut new_gui_events);
+                            new_gui_events.push(GuiParamEvent::EndGesture(prm));
+                            push_linked_gesture(ctrl, &mut new_gui_events, false);
                         }
 
                         response.on_hover_ui(|ui| {
@@ -1668,16 +1924,35 @@ impl PluginGuiImpl for ZfxMainThread<'_> {
         }
     }
 
-    fn set_scale(&self, _scale: f64) -> Result<(), PluginError> {
+    fn set_scale(&self, scale: f64) -> Result<(), PluginError> {
+        // X11/Win32 use physical pixels; the host's absolute scale must drive both
+        // `get_size` and egui's pixels-per-point. OS DPI (Xft.dpi) often disagrees
+        // with the DAW UI scale — if egui uses OS DPI while the parent is sized from
+        // host scale, the UI paints only into a corner of the embed.
+        if !(scale.is_finite() && scale > 0.0) {
+            return Err(PluginError::Message("Invalid GUI scale factor"));
+        }
+        self.gui_scale.set(scale);
+        self.gui_scale_from_host.set(true);
+
+        if let Some(win) = self.gui_window.borrow().as_ref() {
+            let size = self.physical_gui_size();
+            let _ = win.suggest_fallback_scale_factor(scale);
+            let _ = win.resize(baseview::dpi::Size::Physical(
+                baseview::dpi::PhysicalSize {
+                    width: size.width,
+                    height: size.height,
+                },
+            ));
+            if let Some(host_gui) = self.host.get_extension::<HostGui>() {
+                let _ = host_gui.request_resize(&self.host.shared(), size.width, size.height);
+            }
+        }
         Ok(())
     }
 
     fn get_size(&self) -> Option<GuiSize> {
-        let (width, height) = get_window_size(self.shared.layout.as_ref());
-        Some(GuiSize {
-            width: width as u32,
-            height: height as u32,
-        })
+        Some(self.physical_gui_size())
     }
 
     fn can_resize(&self) -> bool {
@@ -1716,16 +1991,25 @@ impl PluginGuiImpl for ZfxMainThread<'_> {
         let raw_handle = unsafe { clap_win.specific.win32 as usize as u64 };
         let wrapper = ClapWindowWrapper(raw_handle);
 
-        let (width, height) = get_window_size(self.shared.layout.as_ref());
+        // Report and create in physical pixels so the embedded child matches the
+        // host parent sized from `get_size` after `set_scale`. Force the same scale
+        // into baseview/egui so PPP matches the physical size (not Xft.dpi alone).
+        let size = self.physical_gui_size();
 
-        let settings = egui_baseview::EguiWindowSettings::new()
+        let mut settings = egui_baseview::EguiWindowSettings::new()
             .with_title(crate::PLUGIN_NAME)
-            .with_size(baseview::dpi::Size::Logical(baseview::dpi::LogicalSize {
-                width,
-                height,
-            }))
+            .with_size(baseview::dpi::Size::Physical(
+                baseview::dpi::PhysicalSize {
+                    width: size.width,
+                    height: size.height,
+                },
+            ))
             .with_resizable(false)
             .with_parent(Some(&wrapper));
+
+        if self.gui_scale_from_host.get() {
+            settings = settings.with_fallback_scale_factor(self.gui_scale.get());
+        }
 
         let app = ZfxApp::new(
             self.shared.layout.clone(),

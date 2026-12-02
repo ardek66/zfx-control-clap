@@ -11,6 +11,15 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
 pub const BRIDGE_MAGIC: u32 = 0x5A46_5842; // 'ZFXB'
 /// Hybrid spin budget before futex sleep (host `wait_done` and worker doorbell idle).
+///
+/// Linux futex wake is cheap — keep the spin short. On Windows (and especially Wine
+/// WoW64) `WaitOnAddress` wake latency is often hundreds of µs to a few ms, so a
+/// longer spin avoids sleeping through a completion that already happened.
+#[cfg(target_os = "linux")]
+pub const IPC_SPIN_US: u64 = 30;
+#[cfg(target_os = "windows")]
+pub const IPC_SPIN_US: u64 = 800;
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 pub const IPC_SPIN_US: u64 = 30;
 pub const MAX_FRAMES: usize = 16384;
 pub const MAX_PARAMS: usize = 128;
@@ -218,6 +227,9 @@ impl ZfxSharedBridge {
     ///
     /// Older finished blocks — including late finishes from a previous miss —
     /// are discarded so the host never introduces a one-block delay.
+    ///
+    /// Prefer [`Self::pop_finished`] in a drain loop when the host must advance
+    /// oversampler state over discarded audio (FIR continuity after a miss).
     pub fn collect_target(
         &self,
         collected: &mut u32,
@@ -236,6 +248,24 @@ impl ZfxSharedBridge {
             }
         }
         played
+    }
+
+    /// Pop the oldest finished slot, always copying audio into `left` / `right`.
+    ///
+    /// Returns `None` when there is nothing finished, or when the slot was
+    /// parameter-only (cursor still advances). Used by the host to drain
+    /// backlog while updating oversampler FIR history on every audio block.
+    pub fn pop_finished(
+        &self,
+        collected: &mut u32,
+        left: &mut [f32],
+        right: &mut [f32],
+    ) -> Option<CollectedBlock> {
+        let done = self.done_seq.load(Ordering::Acquire);
+        if done.wrapping_sub(*collected) == 0 {
+            return None;
+        }
+        self.take_finished(collected, left, right, true)
     }
 
     /// Advance `collected` over one finished slot. When `keep` is set and the
@@ -584,6 +614,91 @@ mod tests {
         assert_eq!(left[0], 2.0);
         assert_eq!(right[0], 2.0);
         assert_eq!(collected, target);
+    }
+
+    #[test]
+    fn pop_finished_copies_each_audio_block_in_order() {
+        let bridge = aligned_bridge();
+        let mut collected = 0u32;
+
+        assert!(bridge.try_publish(collected, |slot| {
+            slot.kind = SLOT_AUDIO;
+            slot.num_frames = 1;
+            slot.host_frames = 1;
+            slot.os_factor = 2;
+            slot.in_l[0] = 1.0;
+        }));
+        {
+            let mut claimed = bridge.claim_block().expect("first");
+            claimed.slot().out_l[0] = 0.25;
+            claimed.slot().out_r[0] = -0.25;
+            claimed.slot().os_factor = 2;
+        }
+
+        assert!(bridge.try_publish(collected, |slot| {
+            slot.kind = SLOT_AUDIO;
+            slot.num_frames = 1;
+            slot.host_frames = 1;
+            slot.os_factor = 2;
+            slot.in_l[0] = 2.0;
+        }));
+        {
+            let mut claimed = bridge.claim_block().expect("second");
+            claimed.slot().out_l[0] = 0.75;
+            claimed.slot().out_r[0] = -0.75;
+            claimed.slot().os_factor = 2;
+        }
+
+        let mut left = [0.0f32; 1];
+        let mut right = [0.0f32; 1];
+        let first = bridge
+            .pop_finished(&mut collected, &mut left, &mut right)
+            .expect("first audio");
+        assert_eq!(first.os_factor, 2);
+        assert_eq!(left[0], 0.25);
+        assert_eq!(right[0], -0.25);
+
+        let second = bridge
+            .pop_finished(&mut collected, &mut left, &mut right)
+            .expect("second audio");
+        assert_eq!(second.os_factor, 2);
+        assert_eq!(left[0], 0.75);
+        assert_eq!(right[0], -0.75);
+        assert!(bridge
+            .pop_finished(&mut collected, &mut left, &mut right)
+            .is_none());
+    }
+
+    #[test]
+    fn publish_succeeds_after_worker_frees_a_full_depth_two_queue() {
+        let bridge = aligned_bridge();
+        let mut collected = 0u32;
+
+        assert!(bridge.try_publish(collected, |_| {}));
+        assert!(bridge.try_publish(collected, |_| {}));
+        assert!(
+            !bridge.try_publish(collected, |_| {}),
+            "depth-2 must reject a third publish"
+        );
+
+        {
+            let _ = bridge.claim_block().expect("finish oldest");
+        }
+        // Host has not collected yet, so submit-collected is still 2 — free the
+        // unread slot by collecting, then a new publish must succeed (retry path).
+        let mut left = [0.0f32; 1];
+        let mut right = [0.0f32; 1];
+        let _ = bridge.collect_output(&mut collected, &mut left, &mut right);
+
+        assert!(
+            bridge.try_publish(collected, |slot| {
+                slot.kind = SLOT_AUDIO;
+                slot.num_frames = 1;
+                slot.host_frames = 1;
+                slot.in_l[0] = 9.0;
+            }),
+            "publish must succeed after a slot is freed"
+        );
     }
 
     fn aligned_bridge() -> Box<ZfxSharedBridge> {

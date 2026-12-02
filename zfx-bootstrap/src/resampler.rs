@@ -651,4 +651,79 @@ mod tests {
             "Min-phase 4x gain mismatch: in={max_in}, out={max_out}"
         );
     }
+
+    /// Skipping a finished OS block without downsampling desyncs FIR history.
+    /// Draining that block into scratch before presenting the next restores
+    /// bit-identical output vs processing both blocks in order (pull_target fix).
+    #[test]
+    fn drain_discarded_block_keeps_downsample_fir_contiguous() {
+        let n = 128;
+        let mut block_a_l = vec![0.0f32; n];
+        let mut block_a_r = vec![0.0f32; n];
+        let mut block_b_l = vec![0.0f32; n];
+        let mut block_b_r = vec![0.0f32; n];
+        for i in 0..n {
+            #[allow(clippy::cast_precision_loss)]
+            let t = i as f32;
+            block_a_l[i] = (2.0 * std::f32::consts::PI * 440.0 * t / 48_000.0).sin();
+            block_a_r[i] = (2.0 * std::f32::consts::PI * 660.0 * t / 48_000.0).sin();
+            block_b_l[i] = (2.0 * std::f32::consts::PI * 880.0 * t / 48_000.0).sin() * 0.5;
+            block_b_r[i] = (2.0 * std::f32::consts::PI * 1100.0 * t / 48_000.0).sin() * 0.5;
+        }
+
+        let mut os_a_l = vec![0.0f32; n * 2];
+        let mut os_a_r = vec![0.0f32; n * 2];
+        let mut os_b_l = vec![0.0f32; n * 2];
+        let mut os_b_r = vec![0.0f32; n * 2];
+
+        // Reference: upsample+downsample A then B in order.
+        let mut reference =
+            StereoOversampler::new(OversamplingMode::Double, OversamplingPhase::Linear);
+        let mut scratch_l = vec![0.0f32; n];
+        let mut scratch_r = vec![0.0f32; n];
+        let mut expected_l = vec![0.0f32; n];
+        let mut expected_r = vec![0.0f32; n];
+        reference.upsample(&block_a_l, &block_a_r, &mut os_a_l, &mut os_a_r);
+        reference.downsample(&os_a_l, &os_a_r, &mut scratch_l, &mut scratch_r);
+        reference.upsample(&block_b_l, &block_b_r, &mut os_b_l, &mut os_b_r);
+        reference.downsample(&os_b_l, &os_b_r, &mut expected_l, &mut expected_r);
+
+        // Broken path: upsample A+B, downsample only B (skip A) — history wrong.
+        let mut broken =
+            StereoOversampler::new(OversamplingMode::Double, OversamplingPhase::Linear);
+        let mut broken_l = vec![0.0f32; n];
+        let mut broken_r = vec![0.0f32; n];
+        broken.upsample(&block_a_l, &block_a_r, &mut os_a_l, &mut os_a_r);
+        broken.upsample(&block_b_l, &block_b_r, &mut os_b_l, &mut os_b_r);
+        broken.downsample(&os_b_l, &os_b_r, &mut broken_l, &mut broken_r);
+        let broken_err: f32 = expected_l
+            .iter()
+            .zip(broken_l.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            broken_err > 1e-3,
+            "skipping downsample of A should desync FIR (err={broken_err})"
+        );
+
+        // Fixed path: upsample A+B, drain-downsample A to scratch, then B.
+        let mut drained =
+            StereoOversampler::new(OversamplingMode::Double, OversamplingPhase::Linear);
+        let mut drained_l = vec![0.0f32; n];
+        let mut drained_r = vec![0.0f32; n];
+        drained.upsample(&block_a_l, &block_a_r, &mut os_a_l, &mut os_a_r);
+        drained.upsample(&block_b_l, &block_b_r, &mut os_b_l, &mut os_b_r);
+        drained.downsample(&os_a_l, &os_a_r, &mut scratch_l, &mut scratch_r); // discard A
+        drained.downsample(&os_b_l, &os_b_r, &mut drained_l, &mut drained_r);
+        for i in 0..n {
+            assert!(
+                (expected_l[i] - drained_l[i]).abs() < 1e-6,
+                "drain-A then present-B must match ordered path at L[{i}]"
+            );
+            assert!(
+                (expected_r[i] - drained_r[i]).abs() < 1e-6,
+                "drain-A then present-B must match ordered path at R[{i}]"
+            );
+        }
+    }
 }

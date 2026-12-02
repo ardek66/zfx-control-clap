@@ -29,9 +29,7 @@ pub fn mirror_to_worker(worker_pid: pid_t, cache: &mut Option<SchedMirror>) {
         return;
     }
 
-    let mut param = sched_param {
-        sched_priority: 0,
-    };
+    let mut param = sched_param { sched_priority: 0 };
     let mut policy: libc::c_int = 0;
     // SAFETY: `pthread_self` is this thread; `param` / `policy` are stack locals.
     let rc = unsafe {

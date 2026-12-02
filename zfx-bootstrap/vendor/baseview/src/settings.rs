@@ -33,18 +33,20 @@ pub struct WindowSettings {
     pub min_size: Option<Size>,
     pub max_size: Option<Size>,
 
-    /// A fallback scale factor, if Baseview couldn't get one from the platform.
+    /// Host/plugin-provided scale factor (e.g. CLAP `set_scale`).
     ///
-    /// If the platform does already provide an accurate scaling factor, this doesn't do anything.
+    /// On X11 this **overrides** `Xft.dpi` when set, so embedded plugin editors can
+    /// match the size the host allocated from `get_size` after `set_scale`.
     ///
-    /// If the given fallback scale factor is actually useful and different from the current one
-    /// (1.0 by default), this will resize and redraw the window accordingly.
+    /// If omitted, Baseview falls back to the platform DPI (or 1.0).
     ///
     /// # Platform compatibility notes.
     ///
-    /// On Win32, this value is used if running on early versions of Windows 10 (or earlier).
+    /// On Win32, this value is used if running on early versions of Windows 10 (or earlier),
+    /// or when the DPI strategy accepts a host-suggested scale.
     ///
-    /// On X11, this value is used if no `Xft.dpi`setting is set.
+    /// On X11, this overrides `Xft.dpi` when present (required for CLAP hosts whose UI
+    /// scale differs from desktop DPI).
     ///
     /// On macOS, this function is always a no-op.
     pub fallback_scale_factor: Option<f64>,

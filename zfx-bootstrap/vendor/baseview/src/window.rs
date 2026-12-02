@@ -112,18 +112,15 @@ impl Window {
         Ok(())
     }
 
-    /// Suggests a fallback scale factor, if Baseview couldn't get one from the platform.
+    /// Suggests a host/plugin scale factor (e.g. CLAP `set_scale`).
     ///
-    /// If the platform does already provide an accurate scaling factor, this doesn't do anything.
-    ///
-    /// If the given fallback scale factor is actually useful and different from the current one
-    /// (1.0 by default), this will resize and redraw the window accordingly.
+    /// On X11 this overrides `Xft.dpi` when applied. The physical pixel size of the
+    /// window is preserved; call [`resize`](Self::resize) if the physical size must
+    /// change as well.
     ///
     /// # Platform compatibility notes.
     ///
-    /// On Win32, this value is used if running on early versions of Windows 10 (or earlier).
-    ///
-    /// On X11, this value is used if no `Xft.dpi`setting is set.
+    /// On Win32, behavior depends on the active DPI scaling strategy.
     ///
     /// On macOS, this function is always a no-op.
     #[inline]
