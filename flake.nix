@@ -56,6 +56,9 @@
             radare2
             binutils
             wineWow64Packages.stable
+            winetricks
+            wineasio
+            pipewire.jack
             (python3.withPackages (ps: [ ps.pyusb ps.python-rtmidi ps.mido ]))
             rustToolchain
             clang
@@ -80,8 +83,10 @@
               pkgs.libglvnd
               pkgs.libxkbcommon
             ]}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+            export ZFX_WINE_PREFIX="''${ZFX_WINE_PREFIX:-$PWD/wine_clap}"
             echo "Zoom C5.1t Reverse Engineering Environment Loaded!"
-            echo "Available tools: ghidra, radare2, strings, unzip, 7z, innoextract, cabextract, wine, python3, clippy, node, rea-mcp"
+            echo "Available tools: ghidra, radare2, strings, unzip, 7z, innoextract, cabextract, wine, winetricks, wineasio, python3, clippy, node, rea-mcp"
+            echo "Windows CLAP test prefix: \$ZFX_WINE_PREFIX  (see WINDOWS_WINE_TEST.md / tools/wine_clap_env.sh)"
           '';
         };
 

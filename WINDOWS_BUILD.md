@@ -2,6 +2,8 @@
 
 This document describes the cross-platform architecture, cross-compilation pipeline, and native build procedures for the Zoom ZFX CLAP plugin bridge supporting both **Linux (x86_64)** and **Windows (x86_64 host / i686 worker)**.
 
+> **Testing Windows builds under Wine:** see [`WINDOWS_WINE_TEST.md`](./WINDOWS_WINE_TEST.md) and `tools/wine_clap_env.sh` for a dedicated wine64 WoW64 prefix that runs REAPER x64 + 32-bit `zfx-worker32.exe` under real Windows IPC (`WaitOnAddress`, Job Objects, `Local\` file mappings).
+
 ---
 
 ## 1. Architectural Model

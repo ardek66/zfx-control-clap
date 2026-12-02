@@ -29,6 +29,7 @@ For technical specifications, mathematical derivations, reverse-engineered binar
   - Full analysis of legacy failure modes and modern restoration techniques.
 - ⚖️ **[LEGAL_NOTICE.md](file:///home/idf/dev/c51t/LEGAL_NOTICE.md)**: Trademark notices, fair-use declarations, and interoperability research statements.
 - 🪟 **[WINDOWS_BUILD.md](file:///home/idf/dev/c51t/WINDOWS_BUILD.md)**: Dual-OS Windows native compilation guide.
+- 🧪 **[WINDOWS_WINE_TEST.md](file:///home/idf/dev/c51t/WINDOWS_WINE_TEST.md)**: Wine64 real-conditions test prefix (REAPER x64 + CLAP + 32-bit worker).
 
 ---
 
