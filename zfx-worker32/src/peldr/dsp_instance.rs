@@ -134,6 +134,8 @@ impl PeModule {
             iface_wrapper: instance,
             effect,
             filter_adapter,
+            hps_cap_bytes: std::cell::Cell::new(0),
+            comb_cap_samples: std::cell::Cell::new(0),
         })
     }
 
@@ -577,12 +579,15 @@ unsafe impl Send for FilterAdapter {}
 // SAFETY: FilterAdapter does not mutate memory concurrently across threads.
 unsafe impl Sync for FilterAdapter {}
 
-#[derive(Clone, Copy)]
 pub struct ZfxDspInstance {
     #[allow(dead_code)]
     pub iface_wrapper: *mut c_void,
     pub effect: *mut AEffect,
     pub filter_adapter: FilterAdapter,
+    /// Grow-only HPS heap capacity (bytes). Avoids RT realloc on OS down-toggle.
+    pub hps_cap_bytes: std::cell::Cell<usize>,
+    /// Grow-only comb delay capacity (samples).
+    pub comb_cap_samples: std::cell::Cell<u32>,
 }
 
 /// f64 planes for the guest DSP, allocated once when the plugin is loaded.
@@ -898,28 +903,34 @@ impl ZfxDspInstance {
                         let p_buf = obj_u8.add(HPS_SR_BUFFER_PTR_OFFSET).cast::<*mut f64>();
                         let old_buf = std::ptr::read_unaligned(p_buf);
                         if is_plausible_heap_buf(old_buf as usize) {
-                            let new_byte_size =
+                            let need =
                                 usize::try_from(sr_i32).unwrap_or(0) * std::mem::size_of::<f64>();
-                            let new_buf =
-                                libc::realloc(old_buf.cast::<libc::c_void>(), new_byte_size)
-                                    .cast::<f64>();
-                            if !new_buf.is_null() {
-                                let old_u = old_buf as usize;
-                                let new_u = new_buf as usize;
-                                for slot in &TRACKED_ALLOCS {
-                                    if slot
-                                        .compare_exchange(
-                                            old_u,
-                                            new_u,
-                                            Ordering::Relaxed,
-                                            Ordering::Relaxed,
-                                        )
-                                        .is_ok()
-                                    {
-                                        break;
+                            let cap = self.hps_cap_bytes.get();
+                            // Grow-only: never shrink on OS / SR down-toggle (RT path).
+                            if need > cap {
+                                let new_buf =
+                                    libc::realloc(old_buf.cast::<libc::c_void>(), need).cast::<f64>();
+                                if !new_buf.is_null() {
+                                    let old_u = old_buf as usize;
+                                    let new_u = new_buf as usize;
+                                    for slot in &TRACKED_ALLOCS {
+                                        if slot
+                                            .compare_exchange(
+                                                old_u,
+                                                new_u,
+                                                Ordering::Relaxed,
+                                                Ordering::Relaxed,
+                                            )
+                                            .is_ok()
+                                        {
+                                            break;
+                                        }
                                     }
+                                    std::ptr::write_unaligned(p_buf, new_buf);
+                                    self.hps_cap_bytes.set(need);
                                 }
-                                std::ptr::write_unaligned(p_buf, new_buf);
+                            } else if cap == 0 {
+                                self.hps_cap_bytes.set(need.max(1));
                             }
                         }
                     }
@@ -946,30 +957,42 @@ impl ZfxDspInstance {
                             let old_buf =
                                 std::ptr::read_unaligned(obj_u8.add(buf_off).cast::<*mut f64>());
                             if is_plausible_heap_buf(old_buf as usize) {
-                                let new_byte_size = usize::try_from(new_len).unwrap_or(0)
+                                let mut cap = self.comb_cap_samples.get();
+                                if cap == 0 {
+                                    cap = current_len;
+                                    self.comb_cap_samples.set(cap);
+                                }
+                                let alloc_len = new_len.max(cap);
+                                let new_byte_size = usize::try_from(alloc_len).unwrap_or(0)
                                     * std::mem::size_of::<f64>();
-                                let new_buf =
+                                let new_buf = if alloc_len > cap {
                                     libc::realloc(old_buf.cast::<libc::c_void>(), new_byte_size)
-                                        .cast::<f64>();
+                                        .cast::<f64>()
+                                } else {
+                                    old_buf
+                                };
                                 if !new_buf.is_null() {
-                                    let old_u = old_buf as usize;
-                                    let new_u = new_buf as usize;
-                                    for slot in &TRACKED_ALLOCS {
-                                        if slot
-                                            .compare_exchange(
-                                                old_u,
-                                                new_u,
-                                                Ordering::Relaxed,
-                                                Ordering::Relaxed,
-                                            )
-                                            .is_ok()
-                                        {
-                                            break;
+                                    if !std::ptr::eq(new_buf, old_buf) {
+                                        let old_u = old_buf as usize;
+                                        let new_u = new_buf as usize;
+                                        for slot in &TRACKED_ALLOCS {
+                                            if slot
+                                                .compare_exchange(
+                                                    old_u,
+                                                    new_u,
+                                                    Ordering::Relaxed,
+                                                    Ordering::Relaxed,
+                                                )
+                                                .is_ok()
+                                            {
+                                                break;
+                                            }
                                         }
+                                        self.comb_cap_samples.set(alloc_len);
                                     }
-                                    if new_len > current_len {
+                                    if alloc_len > current_len {
                                         let added_samples =
-                                            usize::try_from(new_len - current_len).unwrap_or(0);
+                                            usize::try_from(alloc_len - current_len).unwrap_or(0);
                                         let added_ptr =
                                             new_buf.add(usize::try_from(current_len).unwrap_or(0));
                                         std::ptr::write_bytes(added_ptr, 0, added_samples);

@@ -992,22 +992,33 @@ impl Default for BlockTransport {
 const WAIT_FILL_F0_FRAMES: f64 = 1.0;
 /// Fill at [`WAIT_FILL_F0_FRAMES`]. Must stay below [`WAIT_FILL_L`].
 const WAIT_FILL_EPS: f64 = 0.05;
-/// Asymptote of fill as the curve argument → ∞. Caps one instance's wait so a
-/// serial multi-FX chain still fits in one host quantum: worst-case
-/// `N * L ≤ 1`. Sized for ~8–10 ZFX in series (amps/distortion often at 4× OS);
-/// 4× only moves right on this curve, still bounded by `L`.
-const WAIT_FILL_L: f64 = 0.10;
+/// Base asymptote of fill as the curve argument → ∞ (1× OS). Caps one instance
+/// so a serial multi-FX chain still fits in one host quantum at 1×. Oversampling
+/// scales the effective L up to [`WAIT_FILL_L_MAX`] so Live can absorb 2×/4× DSP.
+const WAIT_FILL_L: f64 = 0.15;
+/// Hard cap on per-instance wait fill after OS scaling. Prefer staying Live;
+/// multi-instance chains at high OS should drop OS or instance count first.
+const WAIT_FILL_L_MAX: f64 = 0.55;
 /// Under Wine, cross-process `WaitOnAddress` + WoW64 worker scheduling commonly
-/// exceeds the native 10% budget (~2.1 ms at 1024/48 kHz), so every callback
-/// misses and PDC glitches. Allow a much larger same-callback wait when Wine is
-/// detected (overridable via `ZFX_WAIT_FILL_L`).
+/// exceeds the native budget, so every callback misses and PDC glitches. Allow a
+/// much larger same-callback wait when Wine is detected (overridable via
+/// `ZFX_WAIT_FILL_L`).
 #[cfg(target_os = "windows")]
 const WAIT_FILL_L_WINE: f64 = 0.65;
-/// Argument where fill sits halfway between [`WAIT_FILL_EPS`] and [`WAIT_FILL_L`].
+/// Argument where fill sits halfway between [`WAIT_FILL_EPS`] and the active L.
 const WAIT_FILL_N_HALF: f64 = 512.0;
-/// Consecutive same-callback hits required before clearing PDC spill.
-/// Stops `clap.latency` flickering 0 ↔ live under marginal load.
-const PIPELINE_EXIT_HITS: u8 = 2;
+/// Consecutive same-callback catch-up hits while spilled before clearing PDC.
+/// Requires proven Live viability — slack alone must not exit (avoids 0↔live flicker).
+const PIPELINE_EXIT_HITS: u8 = 4;
+/// Hard cap on spill-mode slot-free wait (µs). Only when depth-2 is full.
+const SLOT_WAIT_CAP_US: u64 = 250;
+
+/// Live same-callback wait vs adaptive one-block PDC spill.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PipelineMode {
+    Live,
+    Spilled,
+}
 
 /// True when the Windows build is running under Wine (`ntdll!wine_get_version`).
 #[cfg(target_os = "windows")]
@@ -1027,7 +1038,7 @@ fn running_under_wine() -> bool {
     })
 }
 
-fn wait_fill_l() -> f64 {
+fn wait_fill_l_base() -> f64 {
     if let Ok(raw) = std::env::var("ZFX_WAIT_FILL_L") {
         if let Ok(v) = raw.parse::<f64>() {
             if v.is_finite() && v > WAIT_FILL_EPS && v <= 0.95 {
@@ -1042,21 +1053,21 @@ fn wait_fill_l() -> f64 {
     WAIT_FILL_L
 }
 
-/// Fraction of block wall-time allowed for one same-callback futex wait.
+/// Live-path fill asymptote: `min(L_max, L_base * os_factor)`.
+fn wait_fill_l_for_os(os_factor: u8) -> f64 {
+    let base = wait_fill_l_base();
+    let scaled = base * f64::from(os_factor.max(1));
+    scaled.min(WAIT_FILL_L_MAX).max(base)
+}
+
+/// Fraction of block wall-time allowed for one same-callback futex wait (Live).
 ///
-/// `fill(F0) = eps`, `fill → L` as `frames → ∞`, halfway at `N_half`:
-/// `fill = L - (L - eps) / (1 + log2(max(frames, F0) / F0) / log2(N_half / F0))`.
-///
-/// Oversampling is folded in by evaluating at `host_frames * os_factor`: more DSP
-/// work moves right on this curve, still bounded by `L`.
-///
-/// The curve is the gate for **when** to escalate: wait up to `B`, and on miss
-/// spill one `live_block` of delay reported via `clap.latency` (PDC). At small
-/// device buffers that extra block is only a few milliseconds and is preferable
-/// to dropouts in a multi-FX chain.
-fn wait_fill(frames: f64) -> f64 {
+/// `fill(F0) = eps`, `fill → L(os)` as `frames → ∞`, halfway at `N_half`.
+/// On miss, spill one `live_block` of `clap.latency` (PDC). Spill recovery does
+/// not use this budget for newest-block waits.
+fn wait_fill(frames: f64, os_factor: u8) -> f64 {
     let frames = frames.max(1.0);
-    let l = wait_fill_l();
+    let l = wait_fill_l_for_os(os_factor);
     let u = (frames.max(WAIT_FILL_F0_FRAMES) / WAIT_FILL_F0_FRAMES).log2();
     let u_half = (WAIT_FILL_N_HALF / WAIT_FILL_F0_FRAMES).log2();
     l - (l - WAIT_FILL_EPS) / (1.0 + u / u_half)
@@ -1102,7 +1113,7 @@ pub struct ZfxAudioProcessor<'a> {
     /// Anticipative host chunks larger than this do not raise the budget or the
     /// reported block latency.
     live_block: u32,
-    /// Clean same-callback hits while spilled. Exit PDC after [`PIPELINE_EXIT_HITS`].
+    /// Spill slack-OK streak. Exit PDC after [`PIPELINE_EXIT_HITS`].
     spill_hits: u8,
     bypass: BypassMode,
     /// Normalized values last sent to the worker. `f32::NAN` = never sent.
@@ -1254,9 +1265,13 @@ impl ZfxAudioProcessor<'_> {
         })
     }
 
-    /// Adopt or shrink the settled live size. Never grows on anticipative chunks.
-    /// Returns `true` when the host callback is larger than live (lookahead) and
-    /// this callback should run in PDC-spill mode.
+    /// Settle the device block size used for wait-fill and PDC units.
+    ///
+    /// Tracks the **max** observed callback size so a short host chunk cannot
+    /// shrink `live_block` and then force spill on the next full quantum
+    /// (`frames > live_block`). Spill is entered only on a Live wait miss (or
+    /// while already spilled) — never by anticipative/larger callbacks alone.
+    /// Returns `true` when this callback should run in spill mode.
     fn settle_live_block(&mut self, frames: u32) -> bool {
         if frames == 0 {
             return self.pipeline_active();
@@ -1265,37 +1280,36 @@ impl ZfxAudioProcessor<'_> {
             self.live_block = frames;
             return false;
         }
-        if frames < self.live_block {
-            self.live_block = frames;
-            if self.pipeline_active() {
-                self.enter_pipeline();
-            }
-            return self.pipeline_active();
-        }
         if frames > self.live_block {
-            self.enter_pipeline();
-            return true;
+            self.live_block = frames;
+            // Refresh reported PDC unit if already spilled; do not enter spill.
+            if self.pipeline_active() {
+                self.set_block_latency(self.live_block.max(1));
+            }
         }
         self.pipeline_active()
     }
 
-    /// Same-callback futex budget for one publish→done wait.
+    /// Same-callback futex budget for one Live publish→done wait.
     ///
-    /// `B = T_live * wait_fill(live_frames * os_factor)`, with `wait_fill → L`.
-    /// Exceeding `B` is the signal to raise `clap.latency` by one live block.
+    /// `B = T_live * wait_fill(live_frames, os_factor)`, with fill asymptote
+    /// `min(L_max, L_base * os)`. Exceeding `B` raises one live block of PDC.
     fn block_budget_us(&self, frames: u32, os_factor: u8) -> u64 {
         let rate_hz = if self.host_sample_rate.is_finite() && self.host_sample_rate > 1.0 {
             self.host_sample_rate.round().max(1.0)
         } else {
             48_000.0
         };
+        // Budget against the settled device quantum (`live_block`), not a short
+        // host chunk — otherwise a 64-frame callback starves wait-fill (~150µs)
+        // and catch-up can never prove Live at a 1024 device size.
         let sized = if self.live_block > 0 {
-            f64::from(self.live_block.min(frames.max(1)))
+            f64::from(self.live_block.max(frames.max(1)))
         } else {
             f64::from(frames.max(1))
         };
         let block_us = sized * 1_000_000.0 / rate_hz;
-        let fill = wait_fill(sized * f64::from(os_factor.max(1)));
+        let fill = wait_fill(sized, os_factor);
         let budget = (block_us * fill).floor();
         if budget.is_finite() && budget > 0.0 {
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -1319,25 +1333,34 @@ impl ZfxAudioProcessor<'_> {
         self.shared.block_latency.load(Ordering::Acquire) > 0
     }
 
+    #[cold]
+    #[inline(never)]
     fn enter_pipeline(&mut self) {
-        self.spill_hits = 0;
+        if !self.pipeline_active() {
+            self.shared.ipc_timing.note_enter_spill();
+            self.spill_hits = 0;
+        }
         self.set_block_latency(self.live_block.max(1));
     }
 
+    #[cold]
+    #[inline(never)]
     fn exit_pipeline(&mut self) {
         self.spill_hits = 0;
         self.set_block_latency(0);
+        self.shared.ipc_timing.note_exit_spill();
     }
 
-    /// Count a catch-up hit while spilled. Clears PDC only after a short streak
-    /// so marginal load cannot bounce host latency every block.
-    fn note_spill_hit(&mut self, bridge: &protocol::ZfxSharedBridge, target: u32, frames: usize) {
-        self.spill_hits = self.spill_hits.saturating_add(1);
-        if self.spill_hits >= PIPELINE_EXIT_HITS {
-            self.pull_target(bridge, target, frames);
-            self.exit_pipeline();
+    /// Spill exit only after consecutive same-callback catch-up hits (Live-viable).
+    fn note_spill_catchup(&mut self, catchup_hit: bool) {
+        if catchup_hit {
+            self.spill_hits = self.spill_hits.saturating_add(1);
+            if self.spill_hits >= PIPELINE_EXIT_HITS {
+                self.exit_pipeline();
+            }
+        } else {
+            self.spill_hits = 0;
         }
-        // Else keep the early-pull outs; reported PDC stays until the streak lands.
     }
 
     fn clear_output(&mut self, host_frames: usize) {
@@ -1495,8 +1518,7 @@ impl ZfxAudioProcessor<'_> {
         }
     }
 
-    /// Curve-budget same-callback wait; on miss / lookahead escalate to one
-    /// `live_block` of `clap.latency` and play from the spill queue.
+    /// Dispatch Live wait-fill vs async depth-1 spill (adaptive one-block PDC).
     #[allow(clippy::too_many_arguments)]
     fn render_through_worker(
         &mut self,
@@ -1510,14 +1532,54 @@ impl ZfxAudioProcessor<'_> {
         transport: BlockTransport,
         batch: &ParamBatch,
     ) {
-        let spilled = self.settle_live_block(frames_u32);
-        if spilled {
-            // Already one block behind: play whatever the worker finished last.
-            self.pull_ready(bridge, frames);
+        let mode = if self.settle_live_block(frames_u32) {
+            PipelineMode::Spilled
+        } else {
+            PipelineMode::Live
+        };
+        match mode {
+            PipelineMode::Live => self.render_live(
+                bridge,
+                frames,
+                frames_u32,
+                dsp_frames,
+                os_factor,
+                #[cfg(feature = "feat_oversampling")]
+                use_oversampling,
+                stereo,
+                transport,
+                batch,
+            ),
+            PipelineMode::Spilled => self.render_spill(
+                bridge,
+                frames,
+                frames_u32,
+                dsp_frames,
+                os_factor,
+                #[cfg(feature = "feat_oversampling")]
+                use_oversampling,
+                stereo,
+                transport,
+                batch,
+            ),
         }
-        // Not spilled: leave prior outs in place so a miss holds last audio
-        // instead of emitting a silent hole while escalating to PDC.
+    }
 
+    /// Live: publish and `wait_done` newest within the OS-scaled fill budget.
+    #[allow(clippy::too_many_arguments)]
+    fn render_live(
+        &mut self,
+        bridge: &protocol::ZfxSharedBridge,
+        frames: usize,
+        frames_u32: u32,
+        dsp_frames: usize,
+        os_factor: u8,
+        #[cfg(feature = "feat_oversampling")] use_oversampling: bool,
+        stereo: bool,
+        transport: BlockTransport,
+        batch: &ParamBatch,
+    ) {
+        // Hold prior outs on miss so escalation is not a silent hole.
         #[allow(clippy::cast_possible_truncation)]
         let sample_rate = self.host_sample_rate as f32 * f32::from(os_factor);
         let budget = self.block_budget_us(frames_u32, os_factor);
@@ -1536,16 +1598,16 @@ impl ZfxAudioProcessor<'_> {
         );
 
         if !published {
-            // Depth-2 full: wait for the worker to free a slot, pull, retry once.
             let pending = bridge.submit_seq.load(Ordering::Acquire);
             let wait_start = std::time::Instant::now();
             let freed = bridge.wait_done(pending, budget);
             let wait_us = u32::try_from(wait_start.elapsed().as_micros()).unwrap_or(u32::MAX);
-            if self
-                .shared
-                .ipc_timing
-                .record(self.live_block.max(frames_u32), os_factor, wait_us, freed)
-            {
+            if self.shared.ipc_timing.record_live(
+                self.live_block.max(1),
+                os_factor,
+                wait_us,
+                freed,
+            ) {
                 self.host.shared().request_callback();
             }
             let _ = self.pull_ready(bridge, frames);
@@ -1576,30 +1638,110 @@ impl ZfxAudioProcessor<'_> {
         let wait_start = std::time::Instant::now();
         let hit = bridge.wait_done(target, remaining);
         let wait_us = u32::try_from(wait_start.elapsed().as_micros()).unwrap_or(u32::MAX);
-        if self
-            .shared
-            .ipc_timing
-            .record(self.live_block.max(frames_u32), os_factor, wait_us, hit)
-        {
-            // First sample since last main-thread drain — wake once to log.
+        if self.shared.ipc_timing.record_live(
+            self.live_block.max(1),
+            os_factor,
+            wait_us,
+            hit,
+        ) {
             self.host.shared().request_callback();
         }
 
-        if spilled {
-            if hit {
-                self.note_spill_hit(bridge, target, frames);
-            } else {
-                self.spill_hits = 0;
-            }
-            // Miss while spilled: keep early-pull audio; PDC stays.
-        } else if hit {
+        if hit {
             self.pull_target(bridge, target, frames);
         } else {
-            // Curve says stop waiting: escalate to PDC. Prefer a finished
-            // depth-2 block if the worker already completed one; else hold-last.
             self.enter_pipeline();
             let _ = self.pull_ready(bridge, frames);
         }
+    }
+
+    /// Spilled: play finished audio, keep worker fed; exit only after catch-up hits.
+    ///
+    /// Steady spill does not require newest completion. When the queue is not
+    /// backed up, opportunistically `wait_done` the just-published block with the
+    /// full Live budget — only those hits count toward leaving PDC, so we return
+    /// to Live only when same-callback completion is proven again.
+    #[allow(clippy::too_many_arguments)]
+    fn render_spill(
+        &mut self,
+        bridge: &protocol::ZfxSharedBridge,
+        frames: usize,
+        frames_u32: u32,
+        dsp_frames: usize,
+        os_factor: u8,
+        #[cfg(feature = "feat_oversampling")] use_oversampling: bool,
+        stereo: bool,
+        transport: BlockTransport,
+        batch: &ParamBatch,
+    ) {
+        let _ = self.pull_ready(bridge, frames);
+
+        #[allow(clippy::cast_possible_truncation)]
+        let sample_rate = self.host_sample_rate as f32 * f32::from(os_factor);
+        let live_budget = self.block_budget_us(frames_u32, os_factor);
+        let mut wait_us = 0u32;
+        let mut published = self.publish_audio_block(
+            bridge,
+            frames_u32,
+            dsp_frames,
+            os_factor,
+            #[cfg(feature = "feat_oversampling")]
+            use_oversampling,
+            stereo,
+            sample_rate,
+            transport,
+            batch,
+        );
+
+        if !published {
+            let done_now = bridge.done_seq.load(Ordering::Acquire);
+            let submit_now = bridge.submit_seq.load(Ordering::Acquire);
+            if submit_now.wrapping_sub(done_now) >= 2 {
+                let budget = live_budget.min(SLOT_WAIT_CAP_US);
+                let wait_start = std::time::Instant::now();
+                let _ = bridge.wait_done(done_now.wrapping_add(1), budget);
+                wait_us = u32::try_from(wait_start.elapsed().as_micros()).unwrap_or(u32::MAX);
+            }
+            let _ = self.pull_ready(bridge, frames);
+            published = self.publish_audio_block(
+                bridge,
+                frames_u32,
+                dsp_frames,
+                os_factor,
+                #[cfg(feature = "feat_oversampling")]
+                use_oversampling,
+                stereo,
+                sample_rate,
+                transport,
+                batch,
+            );
+        }
+
+        let mut catchup_hit = false;
+        if published {
+            self.commit_params(batch);
+            let target = bridge.submit_seq.load(Ordering::Acquire);
+            // Only probe Live viability when not already two-deep.
+            if bridge.in_flight() <= 1 {
+                let wait_start = std::time::Instant::now();
+                catchup_hit = bridge.wait_done(target, live_budget);
+                wait_us = u32::try_from(wait_start.elapsed().as_micros()).unwrap_or(u32::MAX);
+            }
+        }
+
+        let in_flight = bridge.in_flight();
+        let in_flight_u8 = u8::try_from(in_flight.min(255)).unwrap_or(255);
+        // `flag` = catch-up hit (Live-viable), not mere slack.
+        if self.shared.ipc_timing.record_spill(
+            self.live_block.max(1),
+            os_factor,
+            wait_us,
+            catchup_hit,
+            in_flight_u8,
+        ) {
+            self.host.shared().request_callback();
+        }
+        self.note_spill_catchup(catchup_hit);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1727,19 +1869,22 @@ impl<'a> PluginAudioProcessor<'a, ZfxShared, ZfxMainThread<'a>> for ZfxAudioProc
             // SAFETY: `bridge_ptr` is checked non-null and points to the mapped `ZfxSharedBridge` instance.
             unsafe {
                 let bridge = &mut *bridge_ptr;
+                // Prime worker SR/block at max OS (4×) so comb/HPS buffers grow
+                // once at activate; later 1×/2× toggles only shrink logical length.
                 #[cfg(feature = "feat_oversampling")]
                 let target_sr = {
-                    let factor = shared.oversampling_mode().factor() as f32;
-                    (config.sample_rate as f32) * factor
+                    let max_factor =
+                        resampler::OversamplingMode::Quad.factor() as f32;
+                    (config.sample_rate as f32) * max_factor
                 };
                 #[cfg(not(feature = "feat_oversampling"))]
                 let target_sr = config.sample_rate as f32;
                 bridge.sample_rate = target_sr;
                 #[cfg(feature = "feat_oversampling")]
                 {
-                    bridge.block_size = (config.max_frames_count
-                        * (shared.oversampling_mode().factor() as u32))
-                        .max(64);
+                    let max_factor = resampler::OversamplingMode::Quad.factor() as u32;
+                    bridge.block_size =
+                        (config.max_frames_count * max_factor).max(64);
                 }
                 #[cfg(not(feature = "feat_oversampling"))]
                 {

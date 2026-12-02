@@ -7,6 +7,10 @@
 
 #[cfg(target_os = "linux")]
 use libc::{self, pid_t, sched_param};
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "linux")]
+use std::sync::OnceLock;
 
 /// Cached `(policy, sched_priority)` last applied to the worker.
 #[cfg(target_os = "linux")]
@@ -16,11 +20,16 @@ pub struct SchedMirror {
     pub priority: libc::c_int,
 }
 
+#[cfg(target_os = "linux")]
+static MIRROR_FALLBACK_LOGGED: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "linux")]
+static MIRROR_OK_LOGGED: OnceLock<()> = OnceLock::new();
+
 /// Read this thread's scheduler params and apply them to `worker_pid`.
 ///
 /// Soft-fails on `EPERM` / `EINVAL`. Re-applies only when `(policy, prio)`
 /// changed vs `cache`. If `sched_setscheduler` fails, falls back to
-/// `setpriority(PRIO_PROCESS, worker_pid, -10)`.
+/// `setpriority(PRIO_PROCESS, worker_pid, -10)` and logs once.
 ///
 /// Linux only. Does not invent a FIFO priority or set CPU affinity.
 #[cfg(target_os = "linux")]
@@ -52,9 +61,23 @@ pub fn mirror_to_worker(worker_pid: pid_t, cache: &mut Option<SchedMirror>) {
     let set_rc = unsafe { libc::sched_setscheduler(worker_pid, policy, &raw const param) };
     if set_rc == 0 {
         *cache = Some(next);
+        let _ = MIRROR_OK_LOGGED.get_or_init(|| {
+            eprintln!(
+                "[zfx rt] mirrored sched policy={policy} prio={} onto worker pid={worker_pid}",
+                next.priority
+            );
+        });
         return;
     }
     // Soft-fail EPERM/EINVAL (and any other errno): try niceness only.
+    if !MIRROR_FALLBACK_LOGGED.swap(true, Ordering::Relaxed) {
+        let err = std::io::Error::last_os_error();
+        eprintln!(
+            "[zfx rt] sched_setscheduler(pid={worker_pid}, policy={policy}, prio={}) failed ({err}); \
+             falling back to nice -10 (Live wait budget at 64/128 may miss)",
+            next.priority
+        );
+    }
     fallback_nice(worker_pid);
     *cache = Some(next);
 }

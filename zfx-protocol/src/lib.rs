@@ -108,9 +108,15 @@ pub struct CollectedBlock {
 /// Shared memory layout exchanged between 64-bit CLAP host and 32-bit DSP worker.
 ///
 /// Control commands (`CMD_INIT`, `CMD_SHUTDOWN`) use `host_seq` / `worker_seq`.
-/// Audio uses `submit_seq` / `done_seq` and [`slots`](Self::slots). The host
-/// publishes a block and waits in-callback up to a curve budget; on miss it
-/// plays a prior finished block and reports one live block via `clap.latency`.
+/// Audio uses `submit_seq` / `done_seq` and [`slots`](Self::slots).
+///
+/// **Live:** host publishes and `wait_done`s the newest block within a curve
+/// budget. **Spilled (adaptive PDC):** host plays a finished block, publishes
+/// the next without waiting on it, and reports one live block via
+/// `clap.latency` until the worker keeps `in_flight ≤ 1` for a short streak.
+///
+/// Ordering: `Acquire` when reading `done_seq` (after worker); `Release` on
+/// `submit_seq` / doorbell publishes. Seq math always uses wrapping subtract.
 #[repr(C, align(8))]
 pub struct ZfxSharedBridge {
     pub magic: u32,
@@ -164,6 +170,24 @@ impl ZfxSharedBridge {
         self.doorbell.fetch_add(1, Ordering::Release);
         // SAFETY: `doorbell` is an aligned AtomicU32 inside this bridge allocation.
         unsafe { futex_wake(&raw const self.doorbell) }
+    }
+
+    /// Blocks published but not yet finished by the worker (`submit - done`).
+    #[inline(always)]
+    #[must_use]
+    pub fn in_flight(&self) -> u32 {
+        let submit = self.submit_seq.load(Ordering::Relaxed);
+        let done = self.done_seq.load(Ordering::Acquire);
+        submit.wrapping_sub(done)
+    }
+
+    /// True when depth-2 still has room given host `collected` and worker `done`.
+    #[inline(always)]
+    #[must_use]
+    pub fn can_publish(&self, collected: u32) -> bool {
+        let submit = self.submit_seq.load(Ordering::Relaxed);
+        let done = self.done_seq.load(Ordering::Acquire);
+        submit.wrapping_sub(collected) < SLOT_LIMIT && submit.wrapping_sub(done) < SLOT_LIMIT
     }
 
     /// Publish one block into the free slot.

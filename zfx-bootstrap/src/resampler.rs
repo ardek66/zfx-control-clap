@@ -169,21 +169,25 @@ const MIN31_COEFFS: [f32; 31] = [
     0.000_000_18,  // h[30]
 ];
 
-/// Maximum history size for 128-frame chunks (history = 32).
+/// Maximum history size (power of two for ring mask).
 const MAX_STAGE_HISTORY: usize = 32;
+const HISTORY_MASK: usize = MAX_STAGE_HISTORY - 1;
 
-/// 64-byte cache-aligned state buffer for a single half-band filter stage.
-/// Universal alignment matches both Zen 4 and Ivy Bridge (T430) L1D lines.
+/// 64-byte cache-aligned ring state for a single half-band filter stage.
+/// Alignment matches Zen 4 and Ivy Bridge (T430) L1D lines.
 #[repr(align(64))]
 #[derive(Clone)]
 struct HalfBandStage {
     history: [f32; MAX_STAGE_HISTORY],
+    /// Next write index into [`Self::history`].
+    pos: usize,
 }
 
 impl Default for HalfBandStage {
     fn default() -> Self {
         Self {
             history: [0.0; MAX_STAGE_HISTORY],
+            pos: 0,
         }
     }
 }
@@ -191,12 +195,25 @@ impl Default for HalfBandStage {
 impl HalfBandStage {
     fn reset(&mut self) {
         self.history.fill(0.0);
+        self.pos = 0;
+    }
+
+    #[inline(always)]
+    fn push(&mut self, x: f32) {
+        self.history[self.pos & HISTORY_MASK] = x;
+        self.pos = self.pos.wrapping_add(1);
+    }
+
+    /// Sample age 0 = newest.
+    #[inline(always)]
+    fn at(&self, age: usize) -> f32 {
+        self.history[self.pos.wrapping_sub(1 + age) & HISTORY_MASK]
     }
 
     /// 2x Polyphase Upsampling (Linear or Minimum Phase)
     fn upsample_2x(&mut self, phase: OversamplingPhase, input: &[f32], output: &mut [f32]) {
         match phase {
-            OversamplingPhase::Linear => self.upsample_2x_linear(input, output),
+            OversamplingPhase::Linear => (fir_kernels().up_linear)(self, input, output),
             OversamplingPhase::Minimum => self.upsample_2x_minimum(input, output),
         }
     }
@@ -204,92 +221,30 @@ impl HalfBandStage {
     /// 2x Polyphase Downsampling (Linear or Minimum Phase)
     fn downsample_2x(&mut self, phase: OversamplingPhase, input: &[f32], output: &mut [f32]) {
         match phase {
-            OversamplingPhase::Linear => self.downsample_2x_linear(input, output),
+            OversamplingPhase::Linear => (fir_kernels().down_linear)(self, input, output),
             OversamplingPhase::Minimum => self.downsample_2x_minimum(input, output),
         }
     }
 
-    /// Linear-Phase 2x Polyphase Upsampling (FIR Interpolation)
-    ///
-    /// Even output samples y[2n] are direct delayed input copies (multiplication-free).
-    /// Odd output samples y[2n + 1] are computed from 8 symmetric odd tap MACs.
-    fn upsample_2x_linear(&mut self, input: &[f32], output: &mut [f32]) {
-        let n_in = input.len();
-        debug_assert_eq!(output.len(), n_in * 2);
-
-        for (i, &x_new) in input.iter().enumerate() {
-            // Shift history
-            self.history.copy_within(1..16, 0);
-            self.history[15] = x_new;
-
-            // Even output phase: direct center tap delay (0.5 * 2.0 = 1.0)
-            output[2 * i] = self.history[7];
-
-            // Odd output phase: symmetric folded convolution (2.0 * sum)
-            let mut acc = 0.0f32;
-            for (k, &c) in HB31_ODD_COEFFS.iter().enumerate() {
-                let s_prev = self.history[7 - k];
-                let s_next = self.history[8 + k];
-                acc += (s_prev + s_next) * c;
-            }
-            output[2 * i + 1] = acc * 2.0;
-        }
-    }
-
     /// Minimum-Phase 2x Polyphase Upsampling (Causal FIR Interpolation)
-    ///
-    /// Energy is concentrated in earliest taps with zero pre-ringing.
     fn upsample_2x_minimum(&mut self, input: &[f32], output: &mut [f32]) {
         let n_in = input.len();
         debug_assert_eq!(output.len(), n_in * 2);
 
         for (i, &x_new) in input.iter().enumerate() {
-            self.history.copy_within(1..16, 0);
-            self.history[15] = x_new;
+            self.push(x_new);
 
-            // Even output phase: 16 taps
             let mut acc_even = 0.0f32;
             for (k, &c) in MIN31_EVEN_COEFFS.iter().enumerate() {
-                acc_even += self.history[15 - k] * c;
+                acc_even += self.at(k) * c;
             }
             output[2 * i] = acc_even;
 
-            // Odd output phase: 15 taps
             let mut acc_odd = 0.0f32;
             for (k, &c) in MIN31_ODD_COEFFS.iter().enumerate() {
-                acc_odd += self.history[15 - k] * c;
+                acc_odd += self.at(k) * c;
             }
             output[2 * i + 1] = acc_odd;
-        }
-    }
-
-    /// Linear-Phase 2x Polyphase Downsampling (FIR Decimation)
-    ///
-    /// Low-pass filters at Nyquist/2 and decimates by factor of 2.
-    fn downsample_2x_linear(&mut self, input: &[f32], output: &mut [f32]) {
-        let n_out = output.len();
-        debug_assert_eq!(input.len(), n_out * 2);
-
-        for (i, out_sample) in output.iter_mut().enumerate() {
-            let x0 = input[2 * i];
-            let x1 = input[2 * i + 1];
-
-            // Advance 2 input samples into history
-            self.history.copy_within(2..32, 0);
-            self.history[30] = x0;
-            self.history[31] = x1;
-
-            // Center tap contribution: 0.5 * x[n - 15]
-            let mut acc = 0.5 * self.history[16];
-
-            // Odd tap folded contributions
-            for (k, &c) in HB31_ODD_COEFFS.iter().enumerate() {
-                let tap_idx = 2 * k + 1;
-                let s_prev = self.history[16 - tap_idx];
-                let s_next = self.history[16 + tap_idx];
-                acc += (s_prev + s_next) * c;
-            }
-            *out_sample = acc;
         }
     }
 
@@ -299,19 +254,281 @@ impl HalfBandStage {
         debug_assert_eq!(input.len(), n_out * 2);
 
         for (i, out_sample) in output.iter_mut().enumerate() {
-            let x0 = input[2 * i];
-            let x1 = input[2 * i + 1];
-
-            self.history.copy_within(2..32, 0);
-            self.history[30] = x0;
-            self.history[31] = x1;
+            self.push(input[2 * i]);
+            self.push(input[2 * i + 1]);
 
             let mut acc = 0.0f32;
             for (k, &c) in MIN31_COEFFS.iter().enumerate() {
-                acc += self.history[31 - k] * c;
+                acc += self.at(k) * c;
             }
             *out_sample = acc;
         }
+    }
+}
+
+type FirFn = fn(&mut HalfBandStage, &[f32], &mut [f32]);
+
+struct FirKernels {
+    up_linear: FirFn,
+    down_linear: FirFn,
+}
+
+fn fir_kernels() -> &'static FirKernels {
+    use std::sync::OnceLock;
+    static KERNELS: OnceLock<FirKernels> = OnceLock::new();
+    KERNELS.get_or_init(|| {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+                return FirKernels {
+                    up_linear: up_linear_avx2_fma,
+                    down_linear: down_linear_avx2_fma,
+                };
+            }
+            if is_x86_feature_detected!("avx") {
+                return FirKernels {
+                    up_linear: up_linear_avx,
+                    down_linear: down_linear_avx,
+                };
+            }
+            if is_x86_feature_detected!("sse2") {
+                return FirKernels {
+                    up_linear: up_linear_sse2,
+                    down_linear: down_linear_sse2,
+                };
+            }
+        }
+        FirKernels {
+            up_linear: up_linear_scalar,
+            down_linear: down_linear_scalar,
+        }
+    })
+}
+
+fn up_linear_scalar(stage: &mut HalfBandStage, input: &[f32], output: &mut [f32]) {
+    let n_in = input.len();
+    debug_assert_eq!(output.len(), n_in * 2);
+    for (i, &x_new) in input.iter().enumerate() {
+        stage.push(x_new);
+        // Even: delayed copy (age 8 == old history[7] when newest was [15]).
+        output[2 * i] = stage.at(8);
+        let mut acc = 0.0f32;
+        for (k, &c) in HB31_ODD_COEFFS.iter().enumerate() {
+            // old history[7-k] => age 8+k; history[8+k] => age 7-k
+            let s_prev = stage.at(8 + k);
+            let s_next = stage.at(7 - k);
+            acc += (s_prev + s_next) * c;
+        }
+        output[2 * i + 1] = acc * 2.0;
+    }
+}
+
+fn down_linear_scalar(stage: &mut HalfBandStage, input: &[f32], output: &mut [f32]) {
+    let n_out = output.len();
+    debug_assert_eq!(input.len(), n_out * 2);
+    for (i, out_sample) in output.iter_mut().enumerate() {
+        stage.push(input[2 * i]);
+        stage.push(input[2 * i + 1]);
+        // Center tap: old history[16] after write at [30],[31] => age 15.
+        let mut acc = 0.5 * stage.at(15);
+        for (k, &c) in HB31_ODD_COEFFS.iter().enumerate() {
+            let tap = 2 * k + 1;
+            // old history[16 - tap] => age 15+tap; history[16 + tap] => age 15-tap
+            let s_prev = stage.at(15 + tap);
+            let s_next = stage.at(15 - tap);
+            acc += (s_prev + s_next) * c;
+        }
+        *out_sample = acc;
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+fn up_linear_sse2(stage: &mut HalfBandStage, input: &[f32], output: &mut [f32]) {
+    // SAFETY: dispatched only when SSE2 is available.
+    unsafe { up_linear_sse2_inner(stage, input, output) }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+fn down_linear_sse2(stage: &mut HalfBandStage, input: &[f32], output: &mut [f32]) {
+    // SAFETY: dispatched only when SSE2 is available.
+    unsafe { down_linear_sse2_inner(stage, input, output) }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+fn up_linear_avx(stage: &mut HalfBandStage, input: &[f32], output: &mut [f32]) {
+    // SAFETY: dispatched only when AVX is available.
+    unsafe { up_linear_avx_inner(stage, input, output) }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+fn up_linear_avx2_fma(stage: &mut HalfBandStage, input: &[f32], output: &mut [f32]) {
+    // SAFETY: dispatched only when AVX2+FMA are available.
+    unsafe { up_linear_avx2_fma_inner(stage, input, output) }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+fn down_linear_avx(stage: &mut HalfBandStage, input: &[f32], output: &mut [f32]) {
+    // SAFETY: dispatched only when AVX is available.
+    unsafe { down_linear_avx_inner(stage, input, output) }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+fn down_linear_avx2_fma(stage: &mut HalfBandStage, input: &[f32], output: &mut [f32]) {
+    // SAFETY: dispatched only when AVX2+FMA are available.
+    unsafe { down_linear_avx2_fma_inner(stage, input, output) }
+}
+
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64::{
+    __m128, __m256, _mm256_fmadd_ps, _mm256_loadu_ps, _mm256_mul_ps, _mm256_setzero_ps,
+    _mm256_storeu_ps, _mm_loadu_ps, _mm_mul_ps, _mm_storeu_ps,
+};
+#[cfg(target_arch = "x86")]
+use std::arch::x86::{
+    __m128, __m256, _mm256_fmadd_ps, _mm256_loadu_ps, _mm256_mul_ps, _mm256_setzero_ps,
+    _mm256_storeu_ps, _mm_loadu_ps, _mm_mul_ps, _mm_storeu_ps,
+};
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[inline(always)]
+unsafe fn hsum256(v: __m256) -> f32 {
+    let mut lanes = [0.0f32; 8];
+    _mm256_storeu_ps(lanes.as_mut_ptr(), v);
+    lanes.iter().sum()
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[inline(always)]
+unsafe fn hsum128(v: __m128) -> f32 {
+    let mut lanes = [0.0f32; 4];
+    _mm_storeu_ps(lanes.as_mut_ptr(), v);
+    lanes.iter().sum()
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "sse2")]
+unsafe fn up_linear_sse2_inner(stage: &mut HalfBandStage, input: &[f32], output: &mut [f32]) {
+    let n_in = input.len();
+    debug_assert_eq!(output.len(), n_in * 2);
+    for (i, &x_new) in input.iter().enumerate() {
+        stage.push(x_new);
+        output[2 * i] = stage.at(8);
+        let mut paired = [0.0f32; 8];
+        for (k, p) in paired.iter_mut().enumerate() {
+            *p = stage.at(8 + k) + stage.at(7 - k);
+        }
+        let mut acc = 0.0f32;
+        for chunk in 0..2 {
+            let off = chunk * 4;
+            let pv = _mm_loadu_ps(paired[off..].as_ptr());
+            let cv = _mm_loadu_ps(HB31_ODD_COEFFS[off..].as_ptr());
+            acc += hsum128(_mm_mul_ps(pv, cv));
+        }
+        output[2 * i + 1] = acc * 2.0;
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "sse2")]
+unsafe fn down_linear_sse2_inner(stage: &mut HalfBandStage, input: &[f32], output: &mut [f32]) {
+    let n_out = output.len();
+    debug_assert_eq!(input.len(), n_out * 2);
+    for (i, out_sample) in output.iter_mut().enumerate() {
+        stage.push(input[2 * i]);
+        stage.push(input[2 * i + 1]);
+        let mut acc = 0.5 * stage.at(15);
+        let mut paired = [0.0f32; 8];
+        for (k, p) in paired.iter_mut().enumerate() {
+            let tap = 2 * k + 1;
+            *p = stage.at(15 + tap) + stage.at(15 - tap);
+        }
+        for chunk in 0..2 {
+            let off = chunk * 4;
+            let pv = _mm_loadu_ps(paired[off..].as_ptr());
+            let cv = _mm_loadu_ps(HB31_ODD_COEFFS[off..].as_ptr());
+            acc += hsum128(_mm_mul_ps(pv, cv));
+        }
+        *out_sample = acc;
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx")]
+unsafe fn up_linear_avx_inner(stage: &mut HalfBandStage, input: &[f32], output: &mut [f32]) {
+    let n_in = input.len();
+    debug_assert_eq!(output.len(), n_in * 2);
+    let cvec = _mm256_loadu_ps(HB31_ODD_COEFFS.as_ptr());
+    for (i, &x_new) in input.iter().enumerate() {
+        stage.push(x_new);
+        output[2 * i] = stage.at(8);
+        let mut paired = [0.0f32; 8];
+        for (k, p) in paired.iter_mut().enumerate() {
+            *p = stage.at(8 + k) + stage.at(7 - k);
+        }
+        let sum = _mm256_mul_ps(_mm256_loadu_ps(paired.as_ptr()), cvec);
+        output[2 * i + 1] = hsum256(sum) * 2.0;
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn up_linear_avx2_fma_inner(stage: &mut HalfBandStage, input: &[f32], output: &mut [f32]) {
+    let n_in = input.len();
+    debug_assert_eq!(output.len(), n_in * 2);
+    let cvec = _mm256_loadu_ps(HB31_ODD_COEFFS.as_ptr());
+    for (i, &x_new) in input.iter().enumerate() {
+        stage.push(x_new);
+        output[2 * i] = stage.at(8);
+        let mut paired = [0.0f32; 8];
+        for (k, p) in paired.iter_mut().enumerate() {
+            *p = stage.at(8 + k) + stage.at(7 - k);
+        }
+        let sum = _mm256_fmadd_ps(_mm256_loadu_ps(paired.as_ptr()), cvec, _mm256_setzero_ps());
+        output[2 * i + 1] = hsum256(sum) * 2.0;
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx")]
+unsafe fn down_linear_avx_inner(stage: &mut HalfBandStage, input: &[f32], output: &mut [f32]) {
+    let n_out = output.len();
+    debug_assert_eq!(input.len(), n_out * 2);
+    let cvec = _mm256_loadu_ps(HB31_ODD_COEFFS.as_ptr());
+    for (i, out_sample) in output.iter_mut().enumerate() {
+        stage.push(input[2 * i]);
+        stage.push(input[2 * i + 1]);
+        let mut acc = 0.5 * stage.at(15);
+        let mut paired = [0.0f32; 8];
+        for (k, p) in paired.iter_mut().enumerate() {
+            let tap = 2 * k + 1;
+            *p = stage.at(15 + tap) + stage.at(15 - tap);
+        }
+        acc += hsum256(_mm256_mul_ps(_mm256_loadu_ps(paired.as_ptr()), cvec));
+        *out_sample = acc;
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn down_linear_avx2_fma_inner(stage: &mut HalfBandStage, input: &[f32], output: &mut [f32]) {
+    let n_out = output.len();
+    debug_assert_eq!(input.len(), n_out * 2);
+    let cvec = _mm256_loadu_ps(HB31_ODD_COEFFS.as_ptr());
+    for (i, out_sample) in output.iter_mut().enumerate() {
+        stage.push(input[2 * i]);
+        stage.push(input[2 * i + 1]);
+        let mut acc = 0.5 * stage.at(15);
+        let mut paired = [0.0f32; 8];
+        for (k, p) in paired.iter_mut().enumerate() {
+            let tap = 2 * k + 1;
+            *p = stage.at(15 + tap) + stage.at(15 - tap);
+        }
+        acc += hsum256(_mm256_fmadd_ps(
+            _mm256_loadu_ps(paired.as_ptr()),
+            cvec,
+            _mm256_setzero_ps(),
+        ));
+        *out_sample = acc;
     }
 }
 
